@@ -174,7 +174,6 @@ name = "geostore"
 version = "0.1.0"
 dependencies = [
  "geo",
- "rayon",
  "rstar",
  "uuid",
 ]

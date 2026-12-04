@@ -16,7 +16,7 @@ use std::process;
 use std::time::Instant;
 
 use geo::{LineString, Point, Polygon};
-use geostore::{Circle, Entity, Geometry, Store};
+use geostore::{Circle, GeoObj, Store};
 use uuid::Uuid;
 
 /// Every entity is updated once per second.
@@ -181,38 +181,32 @@ struct BenchEntity {
     shape: Shape,
 }
 
-impl Entity for BenchEntity {
-    fn get_id(&self) -> Uuid {
-        self.id
-    }
-
-    fn get_geometry(&self) -> Geometry {
-        match self.shape {
-            Shape::Circle => {
-                Geometry::Circle(Circle::new(Point::new(self.lon, self.lat), self.radius_m))
-            }
+impl From<&BenchEntity> for GeoObj<Uuid> {
+    fn from(entity: &BenchEntity) -> Self {
+        match entity.shape {
+            Shape::Circle => GeoObj::from_circle(
+                entity.id,
+                Circle::new(Point::new(entity.lon, entity.lat), entity.radius_m),
+                0.0,
+            ),
             Shape::Polygon => {
-                let dlat = self.radius_m / METERS_PER_DEG_LAT;
-                let dlon = self.radius_m / self.meters_per_deg_lon;
+                let dlat = entity.radius_m / METERS_PER_DEG_LAT;
+                let dlon = entity.radius_m / entity.meters_per_deg_lon;
                 let exterior = LineString::from(vec![
-                    (self.lon - dlon, self.lat - dlat),
-                    (self.lon + dlon, self.lat - dlat),
-                    (self.lon + dlon, self.lat + dlat),
-                    (self.lon - dlon, self.lat + dlat),
-                    (self.lon - dlon, self.lat - dlat),
+                    (entity.lon - dlon, entity.lat - dlat),
+                    (entity.lon + dlon, entity.lat - dlat),
+                    (entity.lon + dlon, entity.lat + dlat),
+                    (entity.lon - dlon, entity.lat + dlat),
+                    (entity.lon - dlon, entity.lat - dlat),
                 ]);
-                Geometry::Polygon(Polygon::new(exterior, Vec::new()))
+                GeoObj::from_polygon(entity.id, Polygon::new(exterior, Vec::new()), 0.0)
             }
         }
-    }
-
-    fn get_altitude(&self) -> f64 {
-        0.0
     }
 }
 
 struct World {
-    store: Store<BenchEntity>,
+    store: Store<Uuid>,
     states: Vec<EntityState>,
     world_m: f64,
 }
@@ -244,13 +238,13 @@ impl World {
             })
             .collect();
 
-        let entities = states
+        let entities: Vec<BenchEntity> = states
             .iter()
             .map(|state| state.entity(0, world_m, cfg))
             .collect();
 
         Self {
-            store: Store::from_entities(entities),
+            store: Store::from_entities(&entities),
             states,
             world_m,
         }
@@ -282,7 +276,7 @@ fn update_tick(world: &mut World, cfg: &Config, tick: u64) -> f64 {
     let start = Instant::now();
     for state in &world.states {
         let entity = state.entity(tick, world.world_m, cfg);
-        black_box(world.store.update(entity));
+        black_box(world.store.update(&entity));
     }
     start.elapsed().as_secs_f64()
 }
@@ -290,8 +284,8 @@ fn update_tick(world: &mut World, cfg: &Config, tick: u64) -> f64 {
 fn measure(n: usize, cfg: &Config, tick: &mut u64) -> Measurement {
     let mut world = World::build(n, cfg);
 
-    // Warm up: initializes the rayon pool, caches, and lets the r-tree settle
-    // after the bulk load. Not included in the measurement.
+    // Warm up: initializes caches and lets the r-tree settle after the bulk
+    // load. Not included in the measurement.
     update_tick(&mut world, cfg, *tick);
     *tick += 1;
 
@@ -442,7 +436,6 @@ fn main() {
 
 fn print_header(cfg: &Config) {
     let density = 1_000_000.0 / (cfg.spacing_m * cfg.spacing_m);
-    let threads = rayon::current_num_threads();
 
     println!("geo-store update throughput benchmark");
     println!("  target:        every entity updated once per second (1 Hz)");
@@ -467,7 +460,6 @@ fn print_header(cfg: &Config) {
         "  search:        exponential + binary search, {:.1}% tolerance",
         cfg.tolerance_pct
     );
-    println!("  rayon threads: {threads}");
     println!();
     println!(
         "{:>12}  {:>12}  {:>16}  {:>14}",
