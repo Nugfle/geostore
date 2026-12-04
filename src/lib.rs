@@ -1,3 +1,7 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
 use std::collections::BTreeMap;
 
 use geo::{Point, Polygon};
@@ -15,6 +19,11 @@ mod wgs84_to_ecef;
 /// Epsilon of 1 cm for conservative AABBs
 const EPSILON: f64 = 10e-3;
 
+/// An entity as stored in the spatial index.
+///
+/// Values are returned by [`Store::insert`], [`Store::update`] and
+/// [`Store::remove`] to describe collisions or the removed entity. Two values
+/// compare equal when they refer to the same entity ID.
 #[derive(Debug, Clone)]
 pub struct GeoObj {
     uuid: Uuid,
@@ -22,9 +31,13 @@ pub struct GeoObj {
     geometry: Geometry,
 }
 
+/// The shape of an entity in WGS84 longitude/latitude coordinates.
 #[derive(Debug, Clone)]
 pub enum Geometry {
+    /// A polygon whose coordinates are longitude/latitude degrees.
     Polygon(Polygon),
+    /// A circle whose centre is a longitude/latitude point and whose radius is
+    /// measured in metres.
     Circle(Circle),
 }
 
@@ -34,6 +47,10 @@ impl Default for Geometry {
     }
 }
 
+/// A circle on the WGS84 ellipsoid.
+///
+/// The centre is a longitude/latitude point in degrees and the radius is in
+/// metres.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Circle {
     pos: Point,
@@ -41,12 +58,36 @@ pub struct Circle {
 }
 
 impl Circle {
+    /// Creates a circle from a centre point and a radius in metres.
     pub fn new(pos: Point, radius: f64) -> Self {
         Self { pos, radius }
+    }
+
+    /// Returns the centre point in longitude/latitude degrees.
+    pub fn pos(&self) -> Point {
+        self.pos
+    }
+
+    /// Returns the radius in metres.
+    pub fn radius(&self) -> f64 {
+        self.radius
     }
 }
 
 impl GeoObj {
+    /// Returns the ID of the entity.
+    pub fn id(&self) -> Uuid {
+        self.uuid
+    }
+
+    /// Returns the geometry of the entity in WGS84 longitude/latitude
+    /// coordinates.
+    pub fn geometry(&self) -> &Geometry {
+        &self.geometry
+    }
+
+    /// Creates a stored entity from a polygon and an altitude in metres above
+    /// the WGS84 ellipsoid.
     pub fn from_polygon(uuid: Uuid, polygon: Polygon, alt_m: f64) -> Self {
         let ecef_points: Vec<[f64; 3]> = polygon
             .exterior()
@@ -90,6 +131,9 @@ impl GeoObj {
             geometry: Geometry::Polygon(polygon),
         }
     }
+
+    /// Creates a stored entity from a circle and an altitude in metres above
+    /// the WGS84 ellipsoid.
     pub fn from_circle(uuid: Uuid, circle: Circle, alt_m: f64) -> Self {
         let c = wgs84_to_ecef(circle.pos.y(), circle.pos.x(), alt_m);
         let r = circle.radius + EPSILON;
@@ -118,11 +162,20 @@ impl RTreeObject for GeoObj {
     }
 }
 
+/// An entity that can be stored in a [`Store`].
+///
+/// Entity IDs must be unique within a store.
 pub trait Entity {
+    /// Returns the unique ID of the entity.
     fn get_id(&self) -> Uuid;
+
+    /// Returns the geometry in WGS84 longitude/latitude coordinates.
     fn get_geometry(&self) -> Geometry;
+
+    /// Returns the altitude in metres above the WGS84 ellipsoid.
     fn get_altitude(&self) -> f64;
 
+    /// Converts the entity into the representation used by the spatial index.
     fn as_geo_obj(&self) -> GeoObj
     where
         Self: Sized,
@@ -134,6 +187,11 @@ pub trait Entity {
     }
 }
 
+/// A spatial store for moving entities with collision detection.
+///
+/// Entities are indexed in an R-tree by a conservative 3D envelope computed
+/// from their WGS84 geometry. [`Store::insert`] and [`Store::update`] return
+/// every stored entity that collides with the inserted or moved entity.
 pub struct Store<E>
 where
     E: Entity,
@@ -156,6 +214,7 @@ impl<E> Store<E>
 where
     E: Entity,
 {
+    /// Creates an empty store.
     pub fn new() -> Self {
         Self {
             entities: Vec::new(),
@@ -163,18 +222,42 @@ where
             store: RTree::new(),
         }
     }
+
+    /// Builds a store from an existing collection in one bulk load.
+    ///
+    /// If the collection contains duplicate IDs, the last entity for each ID
+    /// is kept.
     pub fn from_entities(entities: Vec<E>) -> Self {
+        let mut id_map = BTreeMap::new();
+        let mut unique = Vec::with_capacity(entities.len());
+        for entity in entities {
+            let id = entity.get_id();
+            match id_map.get(&id).copied() {
+                Some(index) => unique[index] = entity,
+                None => {
+                    id_map.insert(id, unique.len());
+                    unique.push(entity);
+                }
+            }
+        }
+
         Self {
-            id_map: entities
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.get_id(), i))
-                .collect(),
-            store: RTree::bulk_load(entities.iter().map(Entity::as_geo_obj).collect()),
-            entities,
+            store: RTree::bulk_load(unique.iter().map(Entity::as_geo_obj).collect()),
+            entities: unique,
+            id_map,
         }
     }
+
+    /// Inserts an entity and returns every stored entity that collides with
+    /// it.
+    ///
+    /// If an entity with the same ID is already stored, it is replaced as if
+    /// by [`Store::update`].
     pub fn insert(&mut self, entity: E) -> Vec<GeoObj> {
+        if self.id_map.contains_key(&entity.get_id()) {
+            return self.update(entity);
+        }
+
         let geo_obj = entity.as_geo_obj();
         // `locate_in_envelope` only returns entries fully contained in the
         // query box; collisions need every entry whose box *intersects* it.
@@ -188,6 +271,12 @@ where
         self.entities.push(entity);
         collisions
     }
+
+    /// Replaces the stored entity with the same ID and returns every other
+    /// entity that collides with the new geometry.
+    ///
+    /// If no entity with this ID exists, the store is left unchanged and an
+    /// empty vector is returned.
     pub fn update(&mut self, entity: E) -> Vec<GeoObj> {
         let Some(index) = self.id_map.get(&entity.get_id()).copied() else {
             return Vec::new();
@@ -208,18 +297,29 @@ where
         self.store.insert(geo_obj);
         collisions
     }
+
+    /// Returns the number of stored entities.
     pub fn len(&self) -> usize {
         self.entities.len()
     }
+
+    /// Returns `true` if the store contains no entities.
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
     }
-    /// Number of entries in the spatial index. This should always equal
-    /// [`Store::len`]; a mismatch indicates a stale index entry.
+
+    /// Returns the number of entries in the spatial index.
+    ///
+    /// This should always equal [`Store::len`]; a mismatch indicates a stale
+    /// index entry.
     pub fn tree_len(&self) -> usize {
         self.store.size()
     }
-    pub fn remov(&mut self, uuid: Uuid) -> Option<GeoObj> {
+
+    /// Removes the entity with the given ID and returns it.
+    ///
+    /// Returns `None` if no entity with this ID is stored.
+    pub fn remove(&mut self, uuid: Uuid) -> Option<GeoObj> {
         let index = self.id_map.remove(&uuid)?;
         let entity = self.entities.swap_remove(index);
         let geo_obj = entity.as_geo_obj();
@@ -293,7 +393,7 @@ mod tests {
         let mut entities = moving_entities();
         let mut store = Store::from_entities(entities.clone());
 
-        store.remov(entities[0].id).unwrap();
+        store.remove(entities[0].id).unwrap();
         // The store uses swap_remove, so the last entity moves to index 0.
         entities.swap_remove(0);
         assert_eq!(store.len(), entities.len());
@@ -306,6 +406,65 @@ mod tests {
         store.update(moved);
         assert_eq!(store.len(), entities.len());
         assert_eq!(store.tree_len(), entities.len());
+    }
+
+    #[test]
+    fn inserting_an_existing_id_replaces_the_entity() {
+        let id = Uuid::from_u128(1);
+        let old = Moving {
+            id,
+            lon: TEST_LON,
+            lat: TEST_LAT,
+        };
+        let new = Moving {
+            id,
+            lon: TEST_LON + 1.0,
+            lat: TEST_LAT + 1.0,
+        };
+
+        let mut store = Store::new();
+        assert!(store.insert(old.clone()).is_empty());
+
+        // Replacing the entity does not report a collision with its old self.
+        assert!(store.insert(new.clone()).is_empty());
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.tree_len(), 1);
+
+        // The old position is gone from the index.
+        let near_old = Moving {
+            id: Uuid::from_u128(2),
+            lon: old.lon,
+            lat: old.lat,
+        };
+        assert!(store.insert(near_old).is_empty());
+
+        // The new position is indexed.
+        let near_new = Moving {
+            id: Uuid::from_u128(3),
+            lon: new.lon,
+            lat: new.lat,
+        };
+        let collisions = store.insert(near_new);
+        assert_eq!(sorted_ids(&collisions), vec![id]);
+    }
+
+    #[test]
+    fn from_entities_keeps_the_last_duplicate_id() {
+        let id = Uuid::from_u128(1);
+        let old = Moving {
+            id,
+            lon: TEST_LON,
+            lat: TEST_LAT,
+        };
+        let new = Moving {
+            id,
+            lon: TEST_LON + 1.0,
+            lat: TEST_LAT + 1.0,
+        };
+
+        let store = Store::from_entities(vec![old, new]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.tree_len(), 1);
     }
 
     const TEST_LON: f64 = 13.405;

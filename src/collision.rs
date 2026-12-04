@@ -32,6 +32,9 @@ fn collision_exact_polygon_polygon(p: &Polygon, c: &Polygon) -> bool {
 }
 
 impl Geometry {
+    /// Returns `true` if this geometry intersects or touches `other`.
+    ///
+    /// Both geometries must use WGS84 longitude/latitude coordinates.
     pub fn check_collision(&self, other: &Self) -> bool {
         match (self, other) {
             (Geometry::Circle(s), Geometry::Circle(o)) => collision_exact_circle_circle(s, o),
