@@ -16,7 +16,7 @@ use std::process;
 use std::time::Instant;
 
 use geo::{LineString, Point, Polygon};
-use geostore::{Circle, GeoObj, Store};
+use geostore::{AABB, GeoObj, Store, aabb_for_polygon, aabb_from_circle};
 use uuid::Uuid;
 
 /// Every entity is updated once per second.
@@ -172,6 +172,7 @@ impl EntityState {
     }
 }
 
+#[derive(Clone, Debug)]
 struct BenchEntity {
     id: Uuid,
     lon: f64,
@@ -181,32 +182,34 @@ struct BenchEntity {
     shape: Shape,
 }
 
-impl From<&BenchEntity> for GeoObj<Uuid> {
-    fn from(entity: &BenchEntity) -> Self {
-        match entity.shape {
-            Shape::Circle => GeoObj::from_circle(
-                entity.id,
-                Circle::new(Point::new(entity.lon, entity.lat), entity.radius_m),
-                0.0,
-            ),
+impl GeoObj for BenchEntity {
+    type Key = Uuid;
+
+    fn get_id(&self) -> &Self::Key {
+        &self.id
+    }
+
+    fn get_aabb(&self) -> AABB<[f64; 3]> {
+        match self.shape {
+            Shape::Circle => aabb_from_circle(Point::new(self.lon, self.lat), self.radius_m, 0.0),
             Shape::Polygon => {
-                let dlat = entity.radius_m / METERS_PER_DEG_LAT;
-                let dlon = entity.radius_m / entity.meters_per_deg_lon;
+                let dlat = self.radius_m / METERS_PER_DEG_LAT;
+                let dlon = self.radius_m / self.meters_per_deg_lon;
                 let exterior = LineString::from(vec![
-                    (entity.lon - dlon, entity.lat - dlat),
-                    (entity.lon + dlon, entity.lat - dlat),
-                    (entity.lon + dlon, entity.lat + dlat),
-                    (entity.lon - dlon, entity.lat + dlat),
-                    (entity.lon - dlon, entity.lat - dlat),
+                    (self.lon - dlon, self.lat - dlat),
+                    (self.lon + dlon, self.lat - dlat),
+                    (self.lon + dlon, self.lat + dlat),
+                    (self.lon - dlon, self.lat + dlat),
+                    (self.lon - dlon, self.lat - dlat),
                 ]);
-                GeoObj::from_polygon(entity.id, Polygon::new(exterior, Vec::new()), 0.0)
+                aabb_for_polygon(&Polygon::new(exterior, Vec::new()), 0.0)
             }
         }
     }
 }
 
 struct World {
-    store: Store<Uuid>,
+    store: Store<BenchEntity>,
     states: Vec<EntityState>,
     world_m: f64,
 }
@@ -244,7 +247,7 @@ impl World {
             .collect();
 
         Self {
-            store: Store::from_entities(&entities),
+            store: Store::from_entities(entities),
             states,
             world_m,
         }
@@ -276,7 +279,7 @@ fn update_tick(world: &mut World, cfg: &Config, tick: u64) -> f64 {
     let start = Instant::now();
     for state in &world.states {
         let entity = state.entity(tick, world.world_m, cfg);
-        black_box(world.store.update(&entity));
+        black_box(world.store.update(entity));
     }
     start.elapsed().as_secs_f64()
 }

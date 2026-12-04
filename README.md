@@ -4,8 +4,8 @@
 [![Documentation](https://docs.rs/geostore/badge.svg)](https://docs.rs/geostore)
 
 A small spatial store for moving geographic entities. Entities provide a
-circle or polygon in WGS84 longitude/latitude coordinates; the store indexes
-them in an R-tree and returns envelope candidates on insert and update.
+conservative bounding box derived from their WGS84 geometry; the store indexes
+those boxes in an R-tree and returns envelope candidates on insert and update.
 Entities can be removed by ID.
 
 ## Usage
@@ -14,37 +14,50 @@ Add the crate and its coordinate dependencies to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-geostore = "0.1"
+geostore = "0.2"
 geo = "0.34"
 uuid = { version = "1", features = ["v4"] }
 ```
 
-Then implement `From<&YourType>` for `GeoObj`, using the ID type as the
-generic parameter:
+Then implement `GeoObj` for your entity. The bounding-box helpers convert
+WGS84 longitude/latitude and altitude to a conservative ECEF box:
 
 ```rust
 use geo::Point;
-use geostore::{Circle, GeoObj, Store};
+use geostore::{AABB, GeoObj, Store, aabb_from_circle};
 use uuid::Uuid;
 
+#[derive(Clone, Debug)]
 struct Vehicle {
     id: Uuid,
     lon: f64,
     lat: f64,
 }
 
-impl From<&Vehicle> for GeoObj<Uuid> {
+impl GeoObj for Vehicle {
+    type Key = Uuid;
+
+    fn get_id(&self) -> &Self::Key {
+        &self.id
+    }
+
+    fn get_aabb(&self) -> AABB<[f64; 3]> {
+        aabb_from_circle(Point::new(self.lon, self.lat), 25.0, 0.0)
+    }
+}
+
+impl From<&Vehicle> for Vehicle {
     fn from(vehicle: &Vehicle) -> Self {
-        GeoObj::from_circle(
-            vehicle.id,
-            Circle::new(Point::new(vehicle.lon, vehicle.lat), 25.0),
-            0.0, // metres above the WGS84 ellipsoid
-        )
+        Self {
+            id: vehicle.id,
+            lon: vehicle.lon,
+            lat: vehicle.lat,
+        }
     }
 }
 
 fn main() {
-    let mut store: Store<Uuid> = Store::new();
+    let mut store: Store<Vehicle> = Store::new();
 
     let mut car = Vehicle {
         id: Uuid::new_v4(),
@@ -63,14 +76,7 @@ fn main() {
     // Inserting the truck returns the car as an envelope candidate.
     let candidates = store.insert(&truck);
     assert_eq!(candidates.len(), 1);
-
-    // The store does not run exact collision checks; the caller decides.
-    let truck_obj: GeoObj<Uuid> = (&truck).into();
-    let collisions: Vec<_> = candidates
-        .into_iter()
-        .filter(|other| truck_obj.geometry.check_collision(&other.geometry))
-        .collect();
-    assert_eq!(collisions.len(), 1);
+    assert_eq!(candidates[0].id, car.id);
 
     // Move the car and update it by id.
     car.lon = 13.50;
@@ -83,13 +89,13 @@ fn main() {
 
 `Store::insert` and `Store::update` return every stored entity whose envelope
 intersects the inserted or moved entity's envelope. These are candidates only:
-apply `Geometry::check_collision` to decide which ones actually collide. Use
-`GeoObj::id` and `GeoObj::geometry` to inspect the results.
+the store does not run exact geometry checks. Use `Store::query_filtered` to
+query an envelope directly and filter candidates with your own geometry logic.
 
-For polygons, use `GeoObj::from_polygon`; polygon coordinates are also
-interpreted as longitude/latitude. Use `Store::from_entities` to build a store
-from a slice of entities in one bulk load. Entity IDs must be unique; inserting
-an existing ID replaces the stored entity.
+For polygons, use `aabb_for_polygon`; polygon coordinates are also interpreted
+as longitude/latitude. Use `Store::from_entities` to build a store from an
+iterator of entities in one bulk load. Entity IDs must be unique; inserting an
+existing ID replaces the stored entity.
 
 The ID map owns the entities. The R-tree stores only each entity's ID and
 envelope and resolves entities through the map, so the index holds no second

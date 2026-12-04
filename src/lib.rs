@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use rstar::{AABB, RTree, RTreeObject};
+use rstar::{RTree, RTreeObject};
 use std::collections::HashMap;
 
-pub use crate::geo_obj::GeoObj;
+pub use crate::geo_obj::{GeoObj, aabb_for_polygon, aabb_from_circle};
 use crate::wgs84_to_ecef::Ecef;
+pub use rstar::AABB;
 
 mod geo_obj;
 mod wgs84_to_ecef;
@@ -42,8 +43,8 @@ impl<K: PartialEq> PartialEq for IndexNode<K> {
 /// entity's envelope.
 ///
 /// These are candidates only: the store does not perform exact geometry
-/// checks. Use [`Geometry::check_collision`] to decide which candidates
-/// actually collide.
+/// checks. Callers can run their own geometry tests on the returned entities,
+/// or use [`Store::query_filtered`] with a predicate that performs the check.
 ///
 /// The ID map owns every entity. The R-tree only stores each entity's ID and
 /// envelope, which keeps the index small and avoids owning or borrowing the
@@ -109,12 +110,12 @@ where
     /// Inserts an entity and returns every stored entity whose envelope
     /// intersects the new entity's envelope.
     ///
-    /// The returned entities are candidates, not confirmed collisions; apply
-    /// [`Geometry::check_collision`] if an exact answer is needed.
+    /// The returned entities are candidates, not confirmed collisions; run an
+    /// exact geometry check if one is needed.
     ///
     /// If an entity with the same ID is already stored, it is replaced as if
     /// by [`Store::update`].
-    pub fn insert<'a, E>(&mut self, entity: E) -> Vec<&O>
+    pub fn insert<E>(&mut self, entity: E) -> Vec<&O>
     where
         E: Into<O>,
     {
@@ -137,12 +138,12 @@ where
     /// Replaces the stored entity with the same ID and returns every other
     /// entity whose envelope intersects the new geometry's envelope.
     ///
-    /// The returned entities are candidates, not confirmed collisions; apply
-    /// [`Geometry::check_collision`] if an exact answer is needed.
+    /// The returned entities are candidates, not confirmed collisions; run an
+    /// exact geometry check if one is needed.
     ///
     /// If no entity with this ID exists, the store is left unchanged and an
     /// empty vector is returned.
-    pub fn update<'a, E>(&mut self, entity: E) -> Vec<&O>
+    pub fn update<E>(&mut self, entity: E) -> Vec<&O>
     where
         E: Into<O>,
     {
@@ -170,10 +171,12 @@ where
         self.query_filtered(aabb, |o| o.get_id() != &id)
     }
 
-    /// returns the GeoObjects that intersect with the aabb. Filter can be used to
-    /// filter on object specific properties or generic properties like the id.
-    /// the function could also be a closure that captures another geometry from outside
-    /// and then checks for exact intersection
+    /// Returns the entities whose envelopes intersect `aabb`, filtered by
+    /// `filter`.
+    ///
+    /// `aabb` is in ECEF coordinates. The filter runs only for envelope
+    /// candidates and may capture external state, for example to run an exact
+    /// geometry check against a query geometry.
     pub fn query_filtered<F>(&self, aabb: AABB<[f64; 3]>, filter: F) -> Vec<&O>
     where
         F: Fn(&O) -> bool,
@@ -245,11 +248,11 @@ mod tests {
         }
     }
 
-    impl Into<TestObj> for &TestObj {
-        fn into(self) -> TestObj {
+    impl From<&TestObj> for TestObj {
+        fn from(value: &TestObj) -> Self {
             TestObj {
-                id: self.id,
-                aabb: self.aabb,
+                id: value.id,
+                aabb: value.aabb,
             }
         }
     }
@@ -267,8 +270,8 @@ mod tests {
         let a = circle(1, 13.405, 52.52, 20.0);
         let b = circle(2, 13.4051, 52.52, 20.0);
 
-        assert!(store.insert(&a).is_empty());
-        let collisions = store.insert(&b);
+        assert!(store.insert(a).is_empty());
+        let collisions = store.insert(b);
         assert_eq!(collisions.len(), 1);
         assert_eq!(collisions[0].id, 1);
         assert_eq!(store.len(), 2);
@@ -276,14 +279,14 @@ mod tests {
 
         // Move `b` far away. Its old tree entry must be gone.
         let b_moved = circle(2, 14.0, 53.0, 20.0);
-        assert!(store.update(&b_moved).is_empty());
+        assert!(store.update(b_moved).is_empty());
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
 
         // A new entity at the new position collides with `b`, not its old
         // position.
         let c = circle(3, 14.0001, 53.0, 20.0);
-        let collisions = store.insert(&c);
+        let collisions = store.insert(c);
         assert_eq!(collisions.len(), 1);
         assert_eq!(collisions[0].id, 2);
 
@@ -294,12 +297,25 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::needless_borrows_for_generic_args)]
+    fn insert_and_update_accept_borrowed_entities() {
+        let mut store: Store<TestObj> = Store::new();
+        let a = circle(1, 13.405, 52.52, 20.0);
+        let b = circle(2, 13.4051, 52.52, 20.0);
+
+        assert!(store.insert(&a).is_empty());
+        assert_eq!(store.insert(&b).len(), 1);
+        assert_eq!(store.update(&a).len(), 1);
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
     fn inserting_an_existing_id_replaces_it() {
         let mut store: Store<TestObj> = Store::new();
-        assert!(store.insert(&circle(1, 13.405, 52.52, 20.0)).is_empty());
+        assert!(store.insert(circle(1, 13.405, 52.52, 20.0)).is_empty());
 
         // Same ID, far away: replace the entry instead of adding a second one.
-        assert!(store.insert(&circle(1, 14.0, 53.0, 20.0)).is_empty());
+        assert!(store.insert(circle(1, 14.0, 53.0, 20.0)).is_empty());
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
     }
@@ -314,9 +330,9 @@ mod tests {
         let b = circle(2, offset_deg, offset_deg, radius);
 
         let mut store: Store<TestObj> = Store::new();
-        assert!(store.insert(&a).is_empty());
+        assert!(store.insert(a).is_empty());
 
-        let candidates = store.insert(&b);
+        let candidates = store.insert(b);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].id, 1);
     }
@@ -338,9 +354,9 @@ mod tests {
     #[test]
     fn query_filtered_returns_entities_intersecting_the_envelope() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(&circle(1, 0.0, 0.0, 20.0));
-        store.insert(&circle(2, 0.0001, 0.0, 20.0));
-        store.insert(&circle(3, 1.0, 0.0, 20.0));
+        store.insert(circle(1, 0.0, 0.0, 20.0));
+        store.insert(circle(2, 0.0001, 0.0, 20.0));
+        store.insert(circle(3, 1.0, 0.0, 20.0));
 
         let query = aabb_from_circle(Point::new(0.0, 0.0), 20.0, 0.0);
         let mut ids: Vec<u128> = store
@@ -358,9 +374,9 @@ mod tests {
         use std::cell::RefCell;
 
         let mut store: Store<TestObj> = Store::new();
-        store.insert(&circle(1, 0.0, 0.0, 20.0));
-        store.insert(&circle(2, 0.0001, 0.0, 20.0));
-        store.insert(&circle(3, 1.0, 0.0, 20.0));
+        store.insert(circle(1, 0.0, 0.0, 20.0));
+        store.insert(circle(2, 0.0001, 0.0, 20.0));
+        store.insert(circle(3, 1.0, 0.0, 20.0));
 
         let seen = RefCell::new(Vec::new());
         let query = aabb_from_circle(Point::new(0.0, 0.0), 20.0, 0.0);
@@ -379,7 +395,7 @@ mod tests {
     #[test]
     fn query_filtered_returns_empty_when_no_envelope_intersects() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(&circle(1, 0.0, 0.0, 20.0));
+        store.insert(circle(1, 0.0, 0.0, 20.0));
 
         let query = aabb_from_circle(Point::new(10.0, 10.0), 20.0, 0.0);
         assert!(store.query_filtered(query, |_| true).is_empty());
@@ -396,8 +412,8 @@ mod tests {
     #[test]
     fn query_filtered_filter_can_capture_external_state() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(&circle(1, 0.0, 0.0, 20.0));
-        store.insert(&circle(2, 0.0001, 0.0, 20.0));
+        store.insert(circle(1, 0.0, 0.0, 20.0));
+        store.insert(circle(2, 0.0001, 0.0, 20.0));
 
         let excluded = 2;
         let query = aabb_from_circle(Point::new(0.0, 0.0), 20.0, 0.0);

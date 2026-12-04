@@ -1,13 +1,14 @@
 [package]
 name = "geostore"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 authors = ["Niklas Liesch <niklas.liesch@protonmail.com>"]
-description = "A small spatial store for moving geographic entities with collision detection"
+description = "A small spatial store for moving geographic entities backed by an R-tree"
 license = "MIT"
 readme = "README.md"
 documentation = "https://docs.rs/geostore"
+repository = "https://github.com/Nugfle/geostore"
 keywords = ["geospatial", "spatial-index", "collision", "r-tree", "gis"]
 categories = ["science::geo", "data-structures", "algorithms"]
 

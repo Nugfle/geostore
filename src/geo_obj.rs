@@ -7,22 +7,22 @@ use rstar::AABB;
 /// Epsilon of 1 cm for conservative AABBs
 const EPSILON: f64 = 10e-3;
 
-/// An entity as stored in the spatial index.
+/// An entity that can be stored in a [`Store`](crate::Store).
 ///
-/// Values are returned by [`Store::insert`], [`Store::update`] and
-/// [`Store::remove`] to describe collisions or the removed entity. Two values
-/// compare equal when they refer to the same entity ID.
+/// Implementors provide a unique key and a conservative axis-aligned bounding
+/// box in ECEF coordinates. The bounding box must fully contain the entity's
+/// geometry: false positives are allowed, false negatives are not.
 pub trait GeoObj: Clone + Debug {
-    /// The unique identifier of the GeoObj
+    /// The unique identifier of the entity.
     type Key: Eq + Hash + Clone;
-    /// get a reference to the unique identifier of the GeoObj
+    /// Returns a reference to the unique identifier of the entity.
     fn get_id(&self) -> &Self::Key;
-    /// get the conservative bounding box of the GeoObj
+    /// Returns a conservative axis-aligned bounding box in ECEF coordinates.
     fn get_aabb(&self) -> AABB<[f64; 3]>;
 }
 
-/// computes a consvervative axis aligned bounding box in ecef coordinates for a [`Polygon`] of
-/// wgs84 coordinates.
+/// Computes a conservative axis-aligned bounding box in ECEF coordinates for a
+/// [`Polygon`] of WGS84 longitude/latitude coordinates.
 pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<[f64; 3]> {
     let ecef_points: Vec<[f64; 3]> = polygon
         .exterior()
@@ -46,7 +46,7 @@ pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<[f64; 3]> {
     }
     let margin = (WGS84_A + alt_m.abs()) * (1.0 - (max_edge_angle / 2.0).cos()) + EPSILON;
 
-    let aabb = if ecef_points.is_empty() {
+    if ecef_points.is_empty() {
         AABB::from_point(wgs84_to_ecef(0.0, 0.0, alt_m))
     } else {
         let mut lower = [f64::INFINITY; 3];
@@ -58,18 +58,16 @@ pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<[f64; 3]> {
             }
         }
         AABB::from_corners(lower, upper)
-    };
-    aabb
+    }
 }
 
-/// computes a consvervative axis aligned bounding box in ecef coordinates for a Circle given by a
-/// [`Point`] in wgs84 and radius in meters
+/// Computes a conservative axis-aligned bounding box in ECEF coordinates for a
+/// circle given by a WGS84 [`Point`] and a radius in metres.
 pub fn aabb_from_circle(position: Point, radius: f64, alt_m: f64) -> AABB<[f64; 3]> {
     let c = wgs84_to_ecef(position.y(), position.x(), alt_m);
     let r = radius + EPSILON;
-    let aabb = AABB::from_corners(
+    AABB::from_corners(
         [c[0] - r, c[1] - r, c[2] - r],
         [c[0] + r, c[1] + r, c[2] + r],
-    );
-    aabb
+    )
 }
