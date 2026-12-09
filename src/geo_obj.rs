@@ -1,6 +1,6 @@
 use std::{fmt::Debug, hash::Hash};
 
-use crate::wgs84_to_ecef::{WGS84_A, wgs84_to_ecef};
+use crate::wgs84_to_ecef::{Ecef, WGS84_A, wgs84_to_ecef};
 use geo::{Point, Polygon};
 use rstar::AABB;
 
@@ -23,8 +23,8 @@ pub trait GeoObj: Clone + Debug {
 
 /// Computes a conservative axis-aligned bounding box in ECEF coordinates for a
 /// [`Polygon`] of WGS84 longitude/latitude coordinates.
-pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<[f64; 3]> {
-    let ecef_points: Vec<[f64; 3]> = polygon
+pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<Ecef> {
+    let ecef_points: Vec<Ecef> = polygon
         .exterior()
         .points()
         .chain(polygon.interiors().iter().flat_map(|ring| ring.points()))
@@ -63,7 +63,7 @@ pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<[f64; 3]> {
 
 /// Computes a conservative axis-aligned bounding box in ECEF coordinates for a
 /// circle given by a WGS84 [`Point`] and a radius in metres.
-pub fn aabb_from_circle(position: Point, radius: f64, alt_m: f64) -> AABB<[f64; 3]> {
+pub fn aabb_from_circle(position: Point, radius: f64, alt_m: f64) -> AABB<Ecef> {
     let c = wgs84_to_ecef(position.y(), position.x(), alt_m);
     let r = radius + EPSILON;
     AABB::from_corners(

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-use rstar::{RTree, RTreeObject};
+use rstar::{RTree, RTreeObject, iterators::LocateInEnvelopeIntersecting};
 use std::collections::HashMap;
 
 pub use crate::geo_obj::{GeoObj, aabb_for_polygon, aabb_from_circle};
@@ -11,6 +11,37 @@ pub use rstar::AABB;
 
 mod geo_obj;
 mod wgs84_to_ecef;
+
+/// Iterator over Items intersecting the Envelope of the Query
+pub struct QueryIter<'a, O>
+where
+    O: GeoObj,
+{
+    store: &'a HashMap<O::Key, O>,
+    inner: LocateInEnvelopeIntersecting<'a, IndexNode<O::Key>>,
+}
+
+impl<'a, O> QueryIter<'a, O>
+where
+    O: GeoObj,
+{
+    fn new(
+        store: &'a HashMap<O::Key, O>,
+        inner: LocateInEnvelopeIntersecting<'a, IndexNode<O::Key>>,
+    ) -> Self {
+        Self { store, inner }
+    }
+}
+
+impl<'a, O> Iterator for QueryIter<'a, O>
+where
+    O: GeoObj,
+{
+    type Item = &'a O;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|i| self.store.get(&i.id))?
+    }
+}
 
 /// An entry in the spatial index.
 ///
@@ -115,7 +146,7 @@ where
     ///
     /// If an entity with the same ID is already stored, it is replaced as if
     /// by [`Store::update`].
-    pub fn insert<E>(&mut self, entity: E) -> Vec<&O>
+    pub fn insert<E>(&mut self, entity: E)
     where
         E: Into<O>,
     {
@@ -127,12 +158,7 @@ where
 
         let aabb = obj.get_aabb();
         self.id_map.insert(id.clone(), obj);
-        self.store.insert(IndexNode {
-            id: id.clone(),
-            aabb,
-        });
-
-        self.query_filtered(aabb, |o| o.get_id() != &id)
+        self.store.insert(IndexNode { id: id, aabb });
     }
 
     /// Replaces the stored entity with the same ID and returns every other
@@ -143,17 +169,17 @@ where
     ///
     /// If no entity with this ID exists, the store is left unchanged and an
     /// empty vector is returned.
-    pub fn update<E>(&mut self, entity: E) -> Vec<&O>
+    pub fn update<E>(&mut self, entity: E)
     where
         E: Into<O>,
     {
         self.replace(entity.into())
     }
 
-    fn replace(&mut self, obj: O) -> Vec<&O> {
+    fn replace(&mut self, obj: O) {
         let id = obj.get_id().clone();
         let Some(old_aabb) = self.id_map.get(&id).map(|old| old.get_aabb()) else {
-            return Vec::new();
+            return;
         };
 
         self.store.remove(&IndexNode {
@@ -163,12 +189,7 @@ where
 
         let aabb = obj.get_aabb();
         self.id_map.insert(id.clone(), obj);
-        self.store.insert(IndexNode {
-            id: id.clone(),
-            aabb,
-        });
-
-        self.query_filtered(aabb, |o| o.get_id() != &id)
+        self.store.insert(IndexNode { id: id, aabb });
     }
 
     /// Returns the entities whose envelopes intersect `aabb`, filtered by
@@ -177,15 +198,30 @@ where
     /// `aabb` is in ECEF coordinates. The filter runs only for envelope
     /// candidates and may capture external state, for example to run an exact
     /// geometry check against a query geometry.
-    pub fn query_filtered<F>(&self, aabb: AABB<[f64; 3]>, filter: F) -> Vec<&O>
+    pub fn query_filtered<F>(&self, aabb: AABB<Ecef>, filter: F) -> Vec<&O>
     where
         F: Fn(&O) -> bool,
     {
-        self.store
-            .locate_in_envelope_intersecting(aabb)
-            .filter_map(|node| self.id_map.get(&node.id))
-            .filter(|o| filter(*o))
-            .collect()
+        self.query(aabb).filter(|o| filter(*o)).collect()
+    }
+
+    /// Returns all entities whose envelopes intersect `aabb`, excluding the entity with `id`.
+    /// `aabb` is in Ecef coordinates.
+    pub fn get_intersection_exluding_id(&self, aabb: AABB<Ecef>, id: &O::Key) -> Vec<&O> {
+        self.query_filtered(aabb, |obj| obj.get_id() != id)
+    }
+
+    /// Returns all entities whose envelopes intersect `aabb`.
+    pub fn query_unfiltered(&self, aabb: AABB<Ecef>) -> Vec<&O> {
+        self.query(aabb).collect()
+    }
+
+    /// Returns an iterator over all items intersecting with the aabb
+    pub fn query<'a>(&'a self, aabb: AABB<Ecef>) -> QueryIter<'a, O> {
+        QueryIter::new(
+            &self.id_map,
+            self.store.locate_in_envelope_intersecting(aabb),
+        )
     }
 
     /// Returns the entity with the given ID.
@@ -214,13 +250,13 @@ where
     /// Removes the entity with the given ID and returns it.
     ///
     /// Returns `None` if no entity with this ID is stored.
-    pub fn remove(&mut self, id: O::Key) -> Option<O> {
-        let aabb = self.id_map.get(&id)?.get_aabb();
+    pub fn remove(&mut self, id: &O::Key) -> Option<O> {
+        let aabb = self.id_map.get(id)?.get_aabb();
         self.store.remove(&IndexNode {
             id: id.clone(),
             aabb,
         });
-        self.id_map.remove(&id)
+        self.id_map.remove(id)
     }
 }
 

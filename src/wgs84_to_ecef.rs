@@ -8,10 +8,8 @@ pub fn wgs84_to_ecef(lat_deg: f64, lon_deg: f64, alt_m: f64) -> Ecef {
     let lat = lat_deg.to_radians();
     let lon = lon_deg.to_radians();
 
-    let sin_lat = lat.sin();
-    let cos_lat = lat.cos();
-    let sin_lon = lon.sin();
-    let cos_lon = lon.cos();
+    let (sin_lat, cos_lat) = lat.sin_cos();
+    let (sin_lon, cos_lon) = lon.sin_cos();
 
     let n = WGS84_A / (1.0 - WGS84_E2 * sin_lat * sin_lat).sqrt();
 
