@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use hashbrown::HashMap;
 use rstar::{RTree, RTreeObject, iterators::LocateInEnvelopeIntersecting};
-use std::collections::HashMap;
 
 pub use crate::geo_obj::{GeoObj, aabb_for_polygon, aabb_from_circle};
 use crate::wgs84_to_ecef::Ecef;
@@ -138,11 +138,11 @@ where
         }
     }
 
-    /// Inserts an entity and returns every stored entity whose envelope
-    /// intersects the new entity's envelope.
+    /// Inserts an entity.
     ///
-    /// The returned entities are candidates, not confirmed collisions; run an
-    /// exact geometry check if one is needed.
+    /// Entities whose envelopes intersect the new entity can be retrieved with
+    /// [`Store::query_filtered`]. They are candidates only; run an exact
+    /// geometry check if one is needed.
     ///
     /// If an entity with the same ID is already stored, it is replaced as if
     /// by [`Store::update`].
@@ -161,14 +161,13 @@ where
         self.store.insert(IndexNode { id: id, aabb });
     }
 
-    /// Replaces the stored entity with the same ID and returns every other
-    /// entity whose envelope intersects the new geometry's envelope.
+    /// Replaces the stored entity with the same ID.
     ///
-    /// The returned entities are candidates, not confirmed collisions; run an
-    /// exact geometry check if one is needed.
+    /// Entities whose envelopes intersect the new geometry can be retrieved
+    /// with [`Store::query_filtered`]. They are candidates only; run an exact
+    /// geometry check if one is needed.
     ///
-    /// If no entity with this ID exists, the store is left unchanged and an
-    /// empty vector is returned.
+    /// If no entity with this ID exists, the store is left unchanged.
     pub fn update<E>(&mut self, entity: E)
     where
         E: Into<O>,
@@ -305,9 +304,11 @@ mod tests {
         let mut store: Store<TestObj> = Store::new();
         let a = circle(1, 13.405, 52.52, 20.0);
         let b = circle(2, 13.4051, 52.52, 20.0);
+        let b_aabb = b.aabb;
 
-        assert!(store.insert(a).is_empty());
-        let collisions = store.insert(b);
+        store.insert(a);
+        store.insert(b);
+        let collisions = store.get_intersection_exluding_id(b_aabb, &2);
         assert_eq!(collisions.len(), 1);
         assert_eq!(collisions[0].id, 1);
         assert_eq!(store.len(), 2);
@@ -315,18 +316,26 @@ mod tests {
 
         // Move `b` far away. Its old tree entry must be gone.
         let b_moved = circle(2, 14.0, 53.0, 20.0);
-        assert!(store.update(b_moved).is_empty());
+        let b_moved_aabb = b_moved.aabb;
+        store.update(b_moved);
+        assert!(
+            store
+                .get_intersection_exluding_id(b_moved_aabb, &2)
+                .is_empty()
+        );
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
 
         // A new entity at the new position collides with `b`, not its old
         // position.
         let c = circle(3, 14.0001, 53.0, 20.0);
-        let collisions = store.insert(c);
+        let c_aabb = c.aabb;
+        store.insert(c);
+        let collisions = store.get_intersection_exluding_id(c_aabb, &3);
         assert_eq!(collisions.len(), 1);
         assert_eq!(collisions[0].id, 2);
 
-        let removed = store.remove(1).unwrap();
+        let removed = store.remove(&1).unwrap();
         assert_eq!(removed.id, 1);
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
@@ -339,36 +348,42 @@ mod tests {
         let a = circle(1, 13.405, 52.52, 20.0);
         let b = circle(2, 13.4051, 52.52, 20.0);
 
-        assert!(store.insert(&a).is_empty());
-        assert_eq!(store.insert(&b).len(), 1);
-        assert_eq!(store.update(&a).len(), 1);
+        store.insert(&a);
+        store.insert(&b);
+        store.update(&a);
         assert_eq!(store.len(), 2);
+        assert_eq!(store.tree_len(), 2);
     }
 
     #[test]
     fn inserting_an_existing_id_replaces_it() {
         let mut store: Store<TestObj> = Store::new();
-        assert!(store.insert(circle(1, 13.405, 52.52, 20.0)).is_empty());
+        store.insert(circle(1, 13.405, 52.52, 20.0));
 
         // Same ID, far away: replace the entry instead of adding a second one.
-        assert!(store.insert(circle(1, 14.0, 53.0, 20.0)).is_empty());
+        let moved = circle(1, 14.0, 53.0, 20.0);
+        let moved_aabb = moved.aabb;
+        store.insert(moved);
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
+        assert_eq!(store.get(&1).unwrap().aabb, moved_aabb);
     }
 
     #[test]
-    fn insert_returns_envelope_candidates_without_exact_checks() {
+    fn query_returns_envelope_candidates_without_exact_checks() {
         let radius = 100.0;
         let a = circle(1, 0.0, 0.0, radius);
         // About 150 m east and 150 m north of `a`: the envelopes overlap, but
         // the circles are about 212 m apart and do not.
         let offset_deg = 150.0 / 111_320.0;
         let b = circle(2, offset_deg, offset_deg, radius);
+        let b_aabb = b.aabb;
 
         let mut store: Store<TestObj> = Store::new();
-        assert!(store.insert(a).is_empty());
+        store.insert(a);
+        store.insert(b);
 
-        let candidates = store.insert(b);
+        let candidates = store.get_intersection_exluding_id(b_aabb, &2);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].id, 1);
     }

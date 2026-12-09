@@ -14,6 +14,7 @@ categories = ["science::geo", "data-structures", "algorithms"]
 
 [dependencies]
 geo = "0.34.0"
+hashbrown = "0.16"
 rstar = "0.14.0"
 
 [dev-dependencies]

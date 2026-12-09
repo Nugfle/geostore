@@ -5,8 +5,8 @@
 
 A small spatial store for moving geographic entities. Entities provide a
 conservative bounding box derived from their WGS84 geometry; the store indexes
-those boxes in an R-tree and returns envelope candidates on insert and update.
-Entities can be removed by ID.
+those boxes in an R-tree and finds envelope candidates on query. Entities can be
+removed by ID.
 
 ## Usage
 
@@ -70,27 +70,29 @@ fn main() {
         lat: 52.52,
     };
 
-    // The first insert cannot have any candidates yet.
-    assert!(store.insert(&car).is_empty());
+    // Insert the car and truck.
+    store.insert(&car);
+    store.insert(&truck);
 
-    // Inserting the truck returns the car as an envelope candidate.
-    let candidates = store.insert(&truck);
+    // The truck's envelope intersects the car's, so the car is returned as a
+    // candidate. The store does not run exact geometry checks.
+    let candidates = store.query_filtered(truck.get_aabb(), |o| o.id != truck.id);
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, car.id);
 
     // Move the car and update it by id.
     car.lon = 13.50;
-    assert!(store.update(&car).is_empty());
+    store.update(&car);
 
     // Remove by id; the stored object is returned.
-    assert!(store.remove(car.id).is_some());
+    assert!(store.remove(&car.id).is_some());
 }
 ```
 
-`Store::insert` and `Store::update` return every stored entity whose envelope
-intersects the inserted or moved entity's envelope. These are candidates only:
-the store does not run exact geometry checks. Use `Store::query_filtered` to
-query an envelope directly and filter candidates with your own geometry logic.
+Use `Store::query` for a lazy iterator over envelope candidates,
+`Store::query_unfiltered` to collect them, or `Store::query_filtered` to filter
+candidates with your own geometry logic. These are candidates only: the store
+does not run exact geometry checks.
 
 For polygons, use `aabb_for_polygon`; polygon coordinates are also interpreted
 as longitude/latitude. Use `Store::from_entities` to build a store from an
