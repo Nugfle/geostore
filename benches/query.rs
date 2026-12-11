@@ -3,7 +3,6 @@
 //! Usage:
 //!     cargo bench --bench query
 //!     cargo bench --bench query -- query/iter
-//!     cargo bench --bench query -- query/collect
 //!
 //! Every population is generated on a jittered grid around Berlin in one of two
 //! density regimes:
@@ -15,13 +14,8 @@
 //! entities for sparse data and several hundred for dense data. This isolates
 //! how query cost scales with population size and with local entity density.
 //!
-//! Every population is queried in three ways:
-//!
 //! * `iter`: consumes the lazy [`Store::query`] iterator without allocating a
 //!   result vector.
-//! * `collect`: collects the same iterator into a `Vec` (`query_unfiltered`).
-//! * `filtered`: collects through `query_filtered` with a trivially-true
-//!   filter, isolating the filter-passing overhead from the query itself.
 //!
 //! Every iteration performs exactly one query, so Criterion's throughput is
 //! reported as queries per second.
@@ -125,7 +119,7 @@ impl Fixture {
     }
 
     fn hits(&self) -> usize {
-        self.store.query_unfiltered(self.query).len()
+        self.store.query(self.query).count()
     }
 }
 
@@ -153,27 +147,6 @@ fn bench_query(c: &mut Criterion) {
                         visited += 1;
                     }
                     black_box(visited)
-                });
-            });
-
-            // Collect the same iterator. query_unfiltered is exactly
-            // `query(...).collect::<Vec<_>>()`, so this includes allocation and
-            // result-vector writes.
-            let id = BenchmarkId::new(format!("collect/{}", density.label()), n);
-            group.bench_with_input(id, &fixture, |b, fixture| {
-                b.iter(|| black_box(fixture.store.query_unfiltered(black_box(fixture.query))));
-            });
-
-            // A trivially-true filter isolates the query and result-collection
-            // overhead from any geometry check the caller might supply.
-            let id = BenchmarkId::new(format!("filtered/{}", density.label()), n);
-            group.bench_with_input(id, &fixture, |b, fixture| {
-                b.iter(|| {
-                    black_box(
-                        fixture
-                            .store
-                            .query_filtered(black_box(fixture.query), |_| true),
-                    )
                 });
             });
         }

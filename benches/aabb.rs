@@ -5,8 +5,6 @@
 //!     cargo bench --bench aabb -- aabb_for_polygon
 //!
 //! Polygon benchmarks are parameterized by the number of ring vertices.
-//! Throughput is reported per vertex so the linear scaling of the conversion
-//! and curvature-margin passes is visible.
 
 use std::f64::consts::TAU;
 use std::hint::black_box;
@@ -62,7 +60,7 @@ fn bench_polygon(c: &mut Criterion) {
         let polygon = Polygon::new(local_ring(vertices, POLYGON_RADIUS_M), Vec::new());
 
         // Everything includes the repeated closing vertex.
-        group.throughput(Throughput::Elements((vertices + 1) as u64));
+        group.throughput(Throughput::Elements(1));
         group.bench_with_input(
             BenchmarkId::from_parameter(vertices),
             &polygon,
@@ -81,7 +79,7 @@ fn bench_polygon_with_hole(c: &mut Criterion) {
     let polygon = Polygon::new(exterior, vec![hole]);
 
     let mut group = c.benchmark_group("aabb_for_polygon_with_hole");
-    group.throughput(Throughput::Elements((64 + 1 + 32 + 1) as u64));
+    group.throughput(Throughput::Elements(1));
     group.bench_function("exterior_64_hole_32", |b| {
         b.iter(|| aabb_for_polygon(black_box(&polygon), black_box(0.0)));
     });

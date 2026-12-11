@@ -5,14 +5,18 @@
 use hashbrown::HashMap;
 use rstar::{RTree, RTreeObject, iterators::LocateInEnvelopeIntersecting};
 
-pub use crate::geo_obj::{GeoObj, aabb_for_polygon, aabb_from_circle};
+pub use crate::geo_obj::GeoObj;
 use crate::wgs84_to_ecef::Ecef;
+pub use crate::wgs84_to_ecef::{aabb_for_polygon, aabb_from_circle};
 pub use rstar::AABB;
 
 mod geo_obj;
 mod wgs84_to_ecef;
 
-/// Iterator over Items intersecting the Envelope of the Query
+/// A lazy iterator over the entities whose envelopes intersect a query
+/// envelope.
+///
+/// The iterator borrows the store; collected results are references into it.
 pub struct QueryIter<'a, O>
 where
     O: GeoObj,
@@ -38,8 +42,14 @@ where
     O: GeoObj,
 {
     type Item = &'a O;
+
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|i| self.store.get(&i.id))?
+        for node in self.inner.by_ref() {
+            if let Some(obj) = self.store.get(&node.id) {
+                return Some(obj);
+            }
+        }
+        None
     }
 }
 
@@ -47,6 +57,7 @@ where
 ///
 /// The R-tree only stores an entity's ID and envelope. The entity itself is
 /// owned by the store's ID map and is never duplicated in the index.
+#[derive(Debug, PartialEq, Clone, Copy)]
 struct IndexNode<K> {
     id: K,
     aabb: AABB<Ecef>,
@@ -60,22 +71,14 @@ impl<K> RTreeObject for IndexNode<K> {
     }
 }
 
-impl<K: PartialEq> PartialEq for IndexNode<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id
-    }
-}
-
 /// A spatial store for moving entities.
 ///
 /// Entities are indexed in an R-tree by a conservative 3D envelope computed
-/// from their WGS84 geometry. [`Store::insert`] and [`Store::update`] return
-/// every stored entity whose envelope intersects the inserted or moved
-/// entity's envelope.
+/// from their WGS84 geometry. [`Store::query`] returns every stored entity
+/// whose envelope intersects a query envelope.
 ///
 /// These are candidates only: the store does not perform exact geometry
-/// checks. Callers can run their own geometry tests on the returned entities,
-/// or use [`Store::query_filtered`] with a predicate that performs the check.
+/// checks. Callers can filter the query iterator with their own geometry test.
 ///
 /// The ID map owns every entity. The R-tree only stores each entity's ID and
 /// envelope, which keeps the index small and avoids owning or borrowing the
@@ -108,7 +111,34 @@ where
             id_map: HashMap::new(),
         }
     }
+    /// Returns the entity with the given ID.
+    pub fn get(&self, id: &O::Key) -> Option<&O> {
+        self.id_map.get(id)
+    }
 
+    /// Returns the number of stored entities.
+    pub fn len(&self) -> usize {
+        self.id_map.len()
+    }
+
+    /// Returns `true` if the store contains no entities.
+    pub fn is_empty(&self) -> bool {
+        self.id_map.is_empty()
+    }
+
+    /// Returns the number of entries in the spatial index.
+    ///
+    /// This should always equal [`Store::len`]; a mismatch indicates a stale
+    /// index entry.
+    pub fn tree_len(&self) -> usize {
+        self.store.size()
+    }
+}
+
+impl<O> Store<O>
+where
+    O: GeoObj,
+{
     /// Builds a store from an existing collection in one bulk load.
     ///
     /// If the collection contains duplicate IDs, the last entity for each ID
@@ -140,82 +170,65 @@ where
 
     /// Inserts an entity.
     ///
-    /// Entities whose envelopes intersect the new entity can be retrieved with
-    /// [`Store::query_filtered`]. They are candidates only; run an exact
-    /// geometry check if one is needed.
-    ///
     /// If an entity with the same ID is already stored, it is replaced as if
-    /// by [`Store::update`].
-    pub fn insert<E>(&mut self, entity: E)
+    /// by [`Store::update`], and the previous entity is returned. Otherwise
+    /// returns `None`.
+    ///
+    /// To find envelope candidates around the new entity, query the store
+    /// with [`Store::query`]. The results are candidates only; run an exact
+    /// geometry check if one is needed.
+    pub fn insert<E>(&mut self, entity: E) -> Option<O>
     where
         E: Into<O>,
     {
         let obj: O = entity.into();
-        let id = obj.get_id().clone();
-        if self.id_map.contains_key(&id) {
+        let id = obj.get_id();
+        if self.id_map.contains_key(id) {
             return self.replace(obj);
         }
 
-        let aabb = obj.get_aabb();
-        self.id_map.insert(id.clone(), obj);
-        self.store.insert(IndexNode { id: id, aabb });
+        self.store.insert(IndexNode {
+            id: id.clone(),
+            aabb: obj.get_aabb(),
+        });
+        self.id_map.insert(id.clone(), obj)
     }
 
     /// Replaces the stored entity with the same ID.
     ///
-    /// Entities whose envelopes intersect the new geometry can be retrieved
-    /// with [`Store::query_filtered`]. They are candidates only; run an exact
-    /// geometry check if one is needed.
+    /// Returns the previous entity. If no entity with this ID exists, the
+    /// store is left unchanged and `None` is returned.
     ///
-    /// If no entity with this ID exists, the store is left unchanged.
-    pub fn update<E>(&mut self, entity: E)
+    /// To find envelope candidates around the new geometry, query the store
+    /// with [`Store::query`]. The results are candidates only; run an exact
+    /// geometry check if one is needed.
+    pub fn update<E>(&mut self, entity: E) -> Option<O>
     where
         E: Into<O>,
     {
         self.replace(entity.into())
     }
 
-    fn replace(&mut self, obj: O) {
-        let id = obj.get_id().clone();
-        let Some(old_aabb) = self.id_map.get(&id).map(|old| old.get_aabb()) else {
-            return;
-        };
+    fn replace(&mut self, obj: O) -> Option<O> {
+        let id = obj.get_id();
+        let old_aabb = self.id_map.get(id).map(|old| old.get_aabb())?;
 
         self.store.remove(&IndexNode {
             id: id.clone(),
             aabb: old_aabb,
         });
 
-        let aabb = obj.get_aabb();
-        self.id_map.insert(id.clone(), obj);
-        self.store.insert(IndexNode { id: id, aabb });
+        self.store.insert(IndexNode {
+            id: id.clone(),
+            aabb: obj.get_aabb(),
+        });
+        self.id_map.insert(id.clone(), obj)
     }
 
-    /// Returns the entities whose envelopes intersect `aabb`, filtered by
-    /// `filter`.
+    /// Returns an iterator over the entities whose envelopes intersect `aabb`.
     ///
-    /// `aabb` is in ECEF coordinates. The filter runs only for envelope
-    /// candidates and may capture external state, for example to run an exact
-    /// geometry check against a query geometry.
-    pub fn query_filtered<F>(&self, aabb: AABB<Ecef>, filter: F) -> Vec<&O>
-    where
-        F: Fn(&O) -> bool,
-    {
-        self.query(aabb).filter(|o| filter(*o)).collect()
-    }
-
-    /// Returns all entities whose envelopes intersect `aabb`, excluding the entity with `id`.
-    /// `aabb` is in Ecef coordinates.
-    pub fn get_intersection_exluding_id(&self, aabb: AABB<Ecef>, id: &O::Key) -> Vec<&O> {
-        self.query_filtered(aabb, |obj| obj.get_id() != id)
-    }
-
-    /// Returns all entities whose envelopes intersect `aabb`.
-    pub fn query_unfiltered(&self, aabb: AABB<Ecef>) -> Vec<&O> {
-        self.query(aabb).collect()
-    }
-
-    /// Returns an iterator over all items intersecting with the aabb
+    /// `aabb` is in ECEF coordinates. The results are envelope candidates
+    /// only; run an exact geometry check if one is needed.
     pub fn query<'a>(&'a self, aabb: AABB<Ecef>) -> QueryIter<'a, O> {
         QueryIter::new(
             &self.id_map,
@@ -223,39 +236,14 @@ where
         )
     }
 
-    /// Returns the entity with the given ID.
-    pub fn get(&self, id: &O::Key) -> Option<&O> {
-        self.id_map.get(id)
-    }
-
-    /// Returns the number of stored entities.
-    pub fn len(&self) -> usize {
-        self.id_map.len()
-    }
-
-    /// Returns `true` if the store contains no entities.
-    pub fn is_empty(&self) -> bool {
-        self.id_map.is_empty()
-    }
-
-    /// Returns the number of entries in the spatial index.
-    ///
-    /// This should always equal [`Store::len`]; a mismatch indicates a stale
-    /// index entry.
-    pub fn tree_len(&self) -> usize {
-        self.store.size()
-    }
-
     /// Removes the entity with the given ID and returns it.
     ///
     /// Returns `None` if no entity with this ID is stored.
-    pub fn remove(&mut self, id: &O::Key) -> Option<O> {
-        let aabb = self.id_map.get(id)?.get_aabb();
-        self.store.remove(&IndexNode {
-            id: id.clone(),
-            aabb,
-        });
-        self.id_map.remove(id)
+    pub fn remove(&mut self, id: O::Key) -> Option<O> {
+        let aabb = self.id_map.get(&id)?.get_aabb();
+        let old = self.id_map.remove(&id);
+        self.store.remove(&IndexNode { id, aabb });
+        old
     }
 }
 
@@ -263,7 +251,7 @@ where
 mod tests {
     use geo::Point;
 
-    use crate::geo_obj::aabb_from_circle;
+    use crate::aabb_from_circle;
 
     use super::*;
 
@@ -299,46 +287,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn insert_update_and_remove_keep_the_index_in_sync() {
-        let mut store: Store<TestObj> = Store::new();
-        let a = circle(1, 13.405, 52.52, 20.0);
-        let b = circle(2, 13.4051, 52.52, 20.0);
-        let b_aabb = b.aabb;
-
-        store.insert(a);
-        store.insert(b);
-        let collisions = store.get_intersection_exluding_id(b_aabb, &2);
-        assert_eq!(collisions.len(), 1);
-        assert_eq!(collisions[0].id, 1);
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.tree_len(), 2);
-
-        // Move `b` far away. Its old tree entry must be gone.
-        let b_moved = circle(2, 14.0, 53.0, 20.0);
-        let b_moved_aabb = b_moved.aabb;
-        store.update(b_moved);
-        assert!(
-            store
-                .get_intersection_exluding_id(b_moved_aabb, &2)
-                .is_empty()
-        );
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.tree_len(), 2);
-
-        // A new entity at the new position collides with `b`, not its old
-        // position.
-        let c = circle(3, 14.0001, 53.0, 20.0);
-        let c_aabb = c.aabb;
-        store.insert(c);
-        let collisions = store.get_intersection_exluding_id(c_aabb, &3);
-        assert_eq!(collisions.len(), 1);
-        assert_eq!(collisions[0].id, 2);
-
-        let removed = store.remove(&1).unwrap();
-        assert_eq!(removed.id, 1);
-        assert_eq!(store.len(), 2);
-        assert_eq!(store.tree_len(), 2);
+    fn query_ids(store: &Store<TestObj>, aabb: AABB<[f64; 3]>) -> Vec<u128> {
+        let mut ids: Vec<u128> = store.query(aabb).map(|obj| obj.id).collect();
+        ids.sort_unstable();
+        ids
     }
 
     #[test]
@@ -358,125 +310,81 @@ mod tests {
     #[test]
     fn inserting_an_existing_id_replaces_it() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
+        let original = circle(1, 13.405, 52.52, 20.0);
+        let original_aabb = original.aabb;
+        assert!(store.insert(original).is_none());
 
         // Same ID, far away: replace the entry instead of adding a second one.
         let moved = circle(1, 14.0, 53.0, 20.0);
         let moved_aabb = moved.aabb;
-        store.insert(moved);
+        let replaced = store.insert(moved).expect("existing ID should be replaced");
+        assert_eq!(replaced.id, 1);
+        assert_eq!(replaced.aabb, original_aabb);
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
         assert_eq!(store.get(&1).unwrap().aabb, moved_aabb);
     }
 
     #[test]
-    fn query_returns_envelope_candidates_without_exact_checks() {
-        let radius = 100.0;
-        let a = circle(1, 0.0, 0.0, radius);
-        // About 150 m east and 150 m north of `a`: the envelopes overlap, but
-        // the circles are about 212 m apart and do not.
-        let offset_deg = 150.0 / 111_320.0;
-        let b = circle(2, offset_deg, offset_deg, radius);
-        let b_aabb = b.aabb;
-
+    fn update_on_an_unknown_id_leaves_the_store_unchanged() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(a);
-        store.insert(b);
 
-        let candidates = store.get_intersection_exluding_id(b_aabb, &2);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].id, 1);
+        assert!(store.update(circle(1, 13.405, 52.52, 20.0)).is_none());
+        assert!(store.is_empty());
+        assert_eq!(store.tree_len(), 0);
     }
 
     #[test]
-    fn from_entities_keeps_the_last_duplicate_id() {
-        let objects = vec![
-            circle(1, 13.405, 52.52, 20.0),
-            circle(1, 14.0, 53.0, 20.0),
-            circle(2, 14.0, 53.0, 20.0),
-        ];
+    fn insert_update_and_remove_keep_the_index_in_sync() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.insert(circle(2, 13.4051, 52.52, 20.0));
+        assert_eq!(
+            query_ids(&store, circle(0, 13.4051, 52.52, 20.0).aabb),
+            [1, 2]
+        );
 
-        let store: Store<TestObj> = Store::from_entities(&objects);
+        // Move `2` far away. Its old tree entry must be gone.
+        let old_aabb = store.get(&2).unwrap().get_aabb();
+        store.update(circle(2, 14.0, 53.0, 20.0));
+        assert!(store.query(old_aabb).all(|obj| obj.id != 2));
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
-        assert_eq!(store.get(&1).unwrap().aabb, objects[1].aabb);
+
+        // A new entity at the new position finds `2`, not its old position.
+        let c = circle(3, 14.0001, 53.0, 20.0);
+        let c_aabb = c.aabb;
+        store.insert(c);
+        assert_eq!(query_ids(&store, c_aabb), [2, 3]);
+
+        let removed = store.remove(1).unwrap();
+        assert_eq!(removed.id, 1);
+        assert!(store.get(&1).is_none());
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.tree_len(), 2);
     }
 
     #[test]
-    fn query_filtered_returns_entities_intersecting_the_envelope() {
+    fn query_returns_the_entities_whose_envelopes_intersect() {
         let mut store: Store<TestObj> = Store::new();
         store.insert(circle(1, 0.0, 0.0, 20.0));
         store.insert(circle(2, 0.0001, 0.0, 20.0));
         store.insert(circle(3, 1.0, 0.0, 20.0));
 
         let query = aabb_from_circle(Point::new(0.0, 0.0), 20.0, 0.0);
-        let mut ids: Vec<u128> = store
-            .query_filtered(query, |_| true)
-            .iter()
-            .map(|o| o.id)
-            .collect();
-        ids.sort_unstable();
-
-        assert_eq!(ids, vec![1, 2]);
+        assert_eq!(query_ids(&store, query), [1, 2]);
     }
 
     #[test]
-    fn query_filtered_applies_the_filter_only_to_envelope_candidates() {
-        use std::cell::RefCell;
-
-        let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 0.0, 0.0, 20.0));
-        store.insert(circle(2, 0.0001, 0.0, 20.0));
-        store.insert(circle(3, 1.0, 0.0, 20.0));
-
-        let seen = RefCell::new(Vec::new());
-        let query = aabb_from_circle(Point::new(0.0, 0.0), 20.0, 0.0);
-        let results = store.query_filtered(query, |o| {
-            seen.borrow_mut().push(o.id);
-            o.id == 2
-        });
-
-        let mut seen = seen.into_inner();
-        seen.sort_unstable();
-        assert_eq!(seen, vec![1, 2]);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, 2);
-    }
-
-    #[test]
-    fn query_filtered_returns_empty_when_no_envelope_intersects() {
-        let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 0.0, 0.0, 20.0));
-
-        let query = aabb_from_circle(Point::new(10.0, 10.0), 20.0, 0.0);
-        assert!(store.query_filtered(query, |_| true).is_empty());
-    }
-
-    #[test]
-    fn query_filtered_returns_empty_for_an_empty_store() {
+    fn query_on_an_empty_store_is_empty() {
         let store: Store<TestObj> = Store::new();
         let query = AABB::from_corners([0.0; 3], [1.0; 3]);
 
-        assert!(store.query_filtered(query, |_| true).is_empty());
+        assert_eq!(store.query(query).count(), 0);
     }
 
     #[test]
-    fn query_filtered_filter_can_capture_external_state() {
-        let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 0.0, 0.0, 20.0));
-        store.insert(circle(2, 0.0001, 0.0, 20.0));
-
-        let excluded = 2;
-        let query = aabb_from_circle(Point::new(0.0, 0.0), 20.0, 0.0);
-        let results = store.query_filtered(query, |o| o.id != excluded);
-
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, 1);
-        assert!(store.query_filtered(query, |_| false).is_empty());
-    }
-
-    #[test]
-    fn query_filtered_includes_touching_envelopes() {
+    fn query_includes_touching_envelopes() {
         let store: Store<TestObj> = Store::from_entities([
             TestObj {
                 id: 1,
@@ -493,13 +401,20 @@ mod tests {
         ]);
 
         let query = AABB::from_corners([0.0; 3], [1.0; 3]);
-        let mut ids: Vec<u128> = store
-            .query_filtered(query, |_| true)
-            .iter()
-            .map(|o| o.id)
-            .collect();
-        ids.sort_unstable();
+        assert_eq!(query_ids(&store, query), [1, 2]);
+    }
 
-        assert_eq!(ids, vec![1, 2]);
+    #[test]
+    fn from_entities_keeps_the_last_duplicate_id() {
+        let objects = vec![
+            circle(1, 13.405, 52.52, 20.0),
+            circle(1, 14.0, 53.0, 20.0),
+            circle(2, 14.0, 53.0, 20.0),
+        ];
+
+        let store: Store<TestObj> = Store::from_entities(&objects);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.tree_len(), 2);
+        assert_eq!(store.get(&1).unwrap().aabb, objects[1].aabb);
     }
 }

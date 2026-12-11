@@ -14,7 +14,7 @@ Add the crate and its coordinate dependencies to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-geostore = "0.2"
+geostore = "0.4"
 geo = "0.34"
 uuid = { version = "1", features = ["v4"] }
 ```
@@ -74,9 +74,12 @@ fn main() {
     store.insert(&car);
     store.insert(&truck);
 
-    // The truck's envelope intersects the car's, so the car is returned as a
+    // The truck's envelope intersects the car's, so the car is an envelope
     // candidate. The store does not run exact geometry checks.
-    let candidates = store.query_filtered(truck.get_aabb(), |o| o.id != truck.id);
+    let candidates: Vec<_> = store
+        .query(truck.get_aabb())
+        .filter(|o| o.id != truck.id)
+        .collect();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, car.id);
 
@@ -85,14 +88,19 @@ fn main() {
     store.update(&car);
 
     // Remove by id; the stored object is returned.
-    assert!(store.remove(&car.id).is_some());
+    assert!(store.remove(car.id).is_some());
 }
 ```
 
-Use `Store::query` for a lazy iterator over envelope candidates,
-`Store::query_unfiltered` to collect them, or `Store::query_filtered` to filter
-candidates with your own geometry logic. These are candidates only: the store
-does not run exact geometry checks.
+`Store::insert` and `Store::update` return the entity they replaced, if any
+(`None` for a new ID, or for `update` on an unknown ID). To find candidates,
+query the store with an envelope: `Store::query` returns a lazy iterator over
+every stored entity whose envelope intersects it. These are candidates only:
+the store does not run exact geometry checks. Filter the iterator with your own
+geometry logic.
+
+Use `Store::get` to look up an entity by ID. `Store::len`, `Store::is_empty`,
+and `Store::tree_len` report the store and index sizes.
 
 For polygons, use `aabb_for_polygon`; polygon coordinates are also interpreted
 as longitude/latitude. Use `Store::from_entities` to build a store from an
