@@ -49,7 +49,7 @@ pub fn aabb_from_circle(position: Point, radius: f64, alt_m: f64) -> AABB<Ecef> 
 /// Only the exterior ring is converted. Holes are contained within the
 /// exterior ring and cannot expand the polygon's bounding box. An empty
 /// polygon yields a point envelope at the equator.
-pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<Ecef> {
+pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64, margin: f64) -> AABB<Ecef> {
     if polygon.exterior().is_empty() {
         return AABB::from_point(wgs84_to_ecef(0.0, 0.0, alt_m));
     }

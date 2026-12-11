@@ -279,7 +279,7 @@ fn update_tick(world: &mut World, cfg: &Config, tick: u64) -> f64 {
     let start = Instant::now();
     for state in &world.states {
         let entity = state.entity(tick, world.world_m, cfg);
-        black_box(world.store.update(entity));
+        black_box(world.store.insert_or_replace(entity));
     }
     start.elapsed().as_secs_f64()
 }

@@ -62,9 +62,10 @@ fn main() {
     let truck_id = truck.id;
     let truck_aabb = truck.get_aabb();
 
-    // Insert the car and truck. `insert` takes ownership of the entity.
-    store.insert(car.clone());
-    store.insert(truck);
+    // Insert the car and truck. `insert_or_replace` takes ownership of the
+    // entity.
+    store.insert_or_replace(car.clone());
+    store.insert_or_replace(truck);
 
     // The car's envelope intersects the truck's, so the car is an envelope
     // candidate. The store does not run exact geometry checks.
@@ -75,10 +76,12 @@ fn main() {
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, car.id);
 
-    // Move the car and update it by id. `update` also takes ownership and
-    // returns the previous entity.
+    // Move the car and update it by id. `insert_or_replace` also takes
+    // ownership and returns the previous entity.
     car.lon = 13.50;
-    let replaced = store.update(car).expect("the car is stored");
+    let replaced = store
+        .insert_or_replace(car)
+        .expect("the car is stored");
     assert_eq!(replaced.lon, 13.405);
 
     // Remove by id; the stored object is returned.
@@ -86,12 +89,13 @@ fn main() {
 }
 ```
 
-`Store::insert` and `Store::update` take ownership of the entity and return
-the entity they replaced, if any (`None` for a new ID, or for `update` on an
-unknown ID). To find candidates, query the store with an envelope:
-`Store::query` returns a lazy iterator over every stored entity whose envelope
-intersects it. These are candidates only: the store does not run exact
-geometry checks. Filter the iterator with your own geometry logic.
+`Store::insert_or_replace` inserts a new entity or replaces the stored entity
+with the same ID. It takes ownership of the entity and returns the entity it
+replaced, if any (`None` for a new ID). To find candidates, query the store
+with an envelope: `Store::query` returns a lazy iterator over every stored
+entity whose envelope intersects it. These are candidates only: the store does
+not run exact geometry checks. Filter the iterator with your own geometry
+logic.
 
 Use `Store::get` to look up an entity by ID, and `Store::iter` to iterate over
 all stored entities. `Store::len`, `Store::is_empty`, and `Store::tree_len`
@@ -100,8 +104,8 @@ from the store.
 
 For polygons, use `aabb_for_polygon`; polygon coordinates are also interpreted
 as longitude/latitude. Use `Store::from_entities` to build a store from an
-iterator of entities in one bulk load. Entity IDs must be unique; inserting an
-existing ID replaces the stored entity.
+iterator of entities in one bulk load. If the input contains duplicate IDs, the
+last entity for each ID is kept.
 
 The ID map owns the entities. The R-tree stores only each entity's ID and
 envelope and resolves entities through the map, so the index holds no second

@@ -44,10 +44,10 @@ where
     type Item = &'a O;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for node in self.inner.by_ref() {
-            if let Some((obj, _)) = self.store.get(&node.id) {
-                return Some(obj);
-            }
+        if let Some(node) = self.inner.by_ref().next()
+            && let Some((obj, _)) = self.store.get(&node.id)
+        {
+            return Some(obj);
         }
         None
     }
@@ -187,9 +187,9 @@ where
         });
 
         let nodes = id_map
-            .values()
-            .map(|(obj, aabb)| IndexNode {
-                id: obj.get_id().clone(),
+            .iter()
+            .map(|(id, (_, aabb))| IndexNode {
+                id: id.clone(),
                 aabb: *aabb,
             })
             .collect();
@@ -200,68 +200,37 @@ where
         }
     }
 
-    /// Inserts an entity, taking ownership of it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the entity's envelope has a NaN or infinite coordinate.
-    ///
-    /// If an entity with the same ID is already stored, it is replaced as if
-    /// by [`Store::update`], and the previous entity is returned. Otherwise
-    /// returns `None`.
-    ///
-    /// To find envelope candidates around the new entity, query the store
-    /// with [`Store::query`]. The results are candidates only; run an exact
-    /// geometry check if one is needed.
-    pub fn insert(&mut self, entity: O) -> Option<O> {
-        let obj = entity;
-        let id = obj.get_id();
-        if self.id_map.contains_key(id) {
-            return self.replace(obj);
-        }
-
-        let aabb = checked_aabb(&obj);
-        self.store.insert(IndexNode {
-            id: id.clone(),
-            aabb,
-        });
-        self.id_map.insert(id.clone(), (obj, aabb)).map(|(o, _)| o)
-    }
-
-    /// Replaces the stored entity with the same ID, taking ownership of the
-    /// new entity.
+    /// Inserts or replaces the stored entity with the same ID, taking ownership
+    /// of the new entity.
     ///
     /// # Panics
     ///
     /// Panics if the new entity's envelope has a NaN or infinite coordinate.
     ///
-    /// Returns the previous entity. If no entity with this ID exists, the
-    /// store is left unchanged and `None` is returned.
+    /// Returns the previous entity if this ID was already stored, or `None`
+    /// when the entity was newly inserted.
     ///
     /// To find envelope candidates around the new geometry, query the store
     /// with [`Store::query`]. The results are candidates only; run an exact
     /// geometry check if one is needed.
-    pub fn update(&mut self, entity: O) -> Option<O> {
-        self.replace(entity)
-    }
-
-    fn replace(&mut self, obj: O) -> Option<O> {
-        let id = obj.get_id();
-        let old_aabb = self.id_map.get(id).map(|(_, aabb)| aabb)?;
-
-        self.store.remove(&IndexNode {
-            id: id.clone(),
-            aabb: *old_aabb,
-        });
-
-        let new_aabb = checked_aabb(&obj);
-        self.store.insert(IndexNode {
-            id: id.clone(),
-            aabb: new_aabb,
-        });
-        self.id_map
-            .insert(id.clone(), (obj, new_aabb))
-            .map(|(o, _)| o)
+    pub fn insert_or_replace(&mut self, obj: O) -> Option<O> {
+        let id = obj.get_id().clone();
+        let aabb = checked_aabb(&obj);
+        match self.id_map.insert(id.clone(), (obj, aabb)) {
+            Some((old_obj, old_aabb)) if old_aabb == aabb => Some(old_obj),
+            Some((old_obj, old_aabb)) => {
+                self.store.remove(&IndexNode {
+                    id: id.clone(),
+                    aabb: old_aabb,
+                });
+                self.store.insert(IndexNode { id, aabb });
+                Some(old_obj)
+            }
+            None => {
+                self.store.insert(IndexNode { id, aabb });
+                None
+            }
+        }
     }
 
     /// Returns an iterator over the entities whose envelopes intersect `aabb`.
@@ -279,10 +248,9 @@ where
     ///
     /// Returns `None` if no entity with this ID is stored.
     pub fn remove(&mut self, id: O::Key) -> Option<O> {
-        let (_, aabb) = *self.id_map.get(&id)?;
-        let old = self.id_map.remove(&id);
+        let (old, aabb) = self.id_map.remove(&id)?;
         self.store.remove(&IndexNode { id, aabb });
-        old.map(|(o, _)| o)
+        Some(old)
     }
 }
 
@@ -337,9 +305,9 @@ mod tests {
         let a = circle(1, 13.405, 52.52, 20.0);
         let b = circle(2, 13.4051, 52.52, 20.0);
 
-        store.insert(a);
-        store.insert(b);
-        store.update(a);
+        store.insert_or_replace(a);
+        store.insert_or_replace(b);
+        store.insert_or_replace(a);
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
     }
@@ -353,7 +321,7 @@ mod tests {
             circle(3, 14.0, 53.0, 20.0),
         ];
         for entity in entities {
-            store.insert(entity);
+            store.insert_or_replace(entity);
         }
 
         let mut ids: Vec<u128> = store.iter().map(|obj| obj.id).collect();
@@ -371,8 +339,8 @@ mod tests {
     #[test]
     fn clear_removes_all_entities_and_allows_reuse() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
-        store.insert(circle(2, 13.4051, 52.52, 20.0));
+        store.insert_or_replace(circle(1, 13.405, 52.52, 20.0));
+        store.insert_or_replace(circle(2, 13.4051, 52.52, 20.0));
 
         store.clear();
 
@@ -387,7 +355,7 @@ mod tests {
             0
         );
 
-        store.insert(circle(3, 14.0, 53.0, 20.0));
+        store.insert_or_replace(circle(3, 14.0, 53.0, 20.0));
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
     }
@@ -397,12 +365,14 @@ mod tests {
         let mut store: Store<TestObj> = Store::new();
         let original = circle(1, 13.405, 52.52, 20.0);
         let original_aabb = original.aabb;
-        assert!(store.insert(original).is_none());
+        assert!(store.insert_or_replace(original).is_none());
 
         // Same ID, far away: replace the entry instead of adding a second one.
         let moved = circle(1, 14.0, 53.0, 20.0);
         let moved_aabb = moved.aabb;
-        let replaced = store.insert(moved).expect("existing ID should be replaced");
+        let replaced = store
+            .insert_or_replace(moved)
+            .expect("existing ID should be replaced");
         assert_eq!(replaced.id, 1);
         assert_eq!(replaced.aabb, original_aabb);
         assert_eq!(store.len(), 1);
@@ -411,19 +381,10 @@ mod tests {
     }
 
     #[test]
-    fn update_on_an_unknown_id_leaves_the_store_unchanged() {
-        let mut store: Store<TestObj> = Store::new();
-
-        assert!(store.update(circle(1, 13.405, 52.52, 20.0)).is_none());
-        assert!(store.is_empty());
-        assert_eq!(store.tree_len(), 0);
-    }
-
-    #[test]
     fn insert_update_and_remove_keep_the_index_in_sync() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
-        store.insert(circle(2, 13.4051, 52.52, 20.0));
+        store.insert_or_replace(circle(1, 13.405, 52.52, 20.0));
+        store.insert_or_replace(circle(2, 13.4051, 52.52, 20.0));
         assert_eq!(
             query_ids(&store, circle(0, 13.4051, 52.52, 20.0).aabb),
             [1, 2]
@@ -431,7 +392,7 @@ mod tests {
 
         // Move `2` far away. Its old tree entry must be gone.
         let old_aabb = store.get(&2).unwrap().get_aabb();
-        store.update(circle(2, 14.0, 53.0, 20.0));
+        store.insert_or_replace(circle(2, 14.0, 53.0, 20.0));
         assert!(store.query(old_aabb).all(|obj| obj.id != 2));
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
@@ -439,7 +400,7 @@ mod tests {
         // A new entity at the new position finds `2`, not its old position.
         let c = circle(3, 14.0001, 53.0, 20.0);
         let c_aabb = c.aabb;
-        store.insert(c);
+        store.insert_or_replace(c);
         assert_eq!(query_ids(&store, c_aabb), [2, 3]);
 
         let removed = store.remove(1).unwrap();
@@ -452,9 +413,9 @@ mod tests {
     #[test]
     fn query_returns_the_entities_whose_envelopes_intersect() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 0.0, 0.0, 20.0));
-        store.insert(circle(2, 0.0001, 0.0, 20.0));
-        store.insert(circle(3, 1.0, 0.0, 20.0));
+        store.insert_or_replace(circle(1, 0.0, 0.0, 20.0));
+        store.insert_or_replace(circle(2, 0.0001, 0.0, 20.0));
+        store.insert_or_replace(circle(3, 1.0, 0.0, 20.0));
 
         let query = aabb_from_circle(Point::new(0.0, 0.0), 20.0, 0.0);
         assert_eq!(query_ids(&store, query), [1, 2]);
@@ -527,13 +488,13 @@ mod tests {
     fn index_stays_consistent_when_get_aabb_is_not_pure() {
         let mut store: Store<Drifting> = Store::new();
         for id in 0..10 {
-            store.insert(Drifting {
+            store.insert_or_replace(Drifting {
                 id,
                 calls: Cell::new(0),
             });
         }
         for id in 0..10 {
-            store.update(Drifting {
+            store.insert_or_replace(Drifting {
                 id,
                 calls: Cell::new(0),
             });
@@ -551,7 +512,7 @@ mod tests {
     #[test]
     fn remove_of_an_unknown_id_leaves_the_store_unchanged() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.insert_or_replace(circle(1, 13.405, 52.52, 20.0));
 
         assert!(store.remove(99).is_none());
         assert_eq!(store.len(), 1);
@@ -562,7 +523,7 @@ mod tests {
     #[test]
     fn remove_twice_returns_none_the_second_time() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.insert_or_replace(circle(1, 13.405, 52.52, 20.0));
 
         assert!(store.remove(1).is_some());
         assert!(store.remove(1).is_none());
@@ -572,12 +533,12 @@ mod tests {
     #[test]
     fn an_id_can_be_reinserted_after_removal() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.insert_or_replace(circle(1, 13.405, 52.52, 20.0));
         store.remove(1);
 
         let moved = circle(1, 14.0, 53.0, 20.0);
         let moved_aabb = moved.aabb;
-        assert!(store.insert(moved).is_none());
+        assert!(store.insert_or_replace(moved).is_none());
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
         assert_eq!(query_ids(&store, moved_aabb), [1]);
@@ -587,9 +548,9 @@ mod tests {
     fn updating_with_an_identical_envelope_keeps_one_entry() {
         let mut store: Store<TestObj> = Store::new();
         let entity = circle(1, 13.405, 52.52, 20.0);
-        store.insert(entity);
+        store.insert_or_replace(entity);
 
-        let previous = store.update(entity).expect("entity is stored");
+        let previous = store.insert_or_replace(entity).expect("entity is stored");
         assert_eq!(previous.aabb, entity.aabb);
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
@@ -608,11 +569,11 @@ mod tests {
     #[test]
     fn query_with_a_point_envelope_finds_envelopes_that_contain_it() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(TestObj {
+        store.insert_or_replace(TestObj {
             id: 1,
             aabb: AABB::from_corners([0.0; 3], [2.0; 3]),
         });
-        store.insert(TestObj {
+        store.insert_or_replace(TestObj {
             id: 2,
             aabb: AABB::from_corners([5.0; 3], [6.0; 3]),
         });
@@ -624,7 +585,7 @@ mod tests {
     #[test]
     fn query_with_a_disjoint_envelope_is_empty() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.insert_or_replace(circle(1, 13.405, 52.52, 20.0));
 
         let far = aabb_from_circle(Point::new(-70.0, -33.0), 20.0, 0.0);
         assert!(query_ids(&store, far).is_empty());
@@ -664,7 +625,7 @@ mod tests {
     #[should_panic(expected = "finite coordinates")]
     fn insert_rejects_a_nan_envelope() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(TestObj {
+        store.insert_or_replace(TestObj {
             id: 1,
             aabb: AABB::from_corners([f64::NAN; 3], [f64::NAN; 3]),
         });
@@ -674,8 +635,8 @@ mod tests {
     #[should_panic(expected = "finite coordinates")]
     fn update_rejects_an_infinite_envelope() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 13.405, 52.52, 20.0));
-        store.update(TestObj {
+        store.insert_or_replace(circle(1, 13.405, 52.52, 20.0));
+        store.insert_or_replace(TestObj {
             id: 1,
             aabb: AABB::from_corners([0.0; 3], [f64::INFINITY; 3]),
         });
@@ -693,9 +654,9 @@ mod tests {
     #[test]
     fn get_and_iter_return_the_most_recent_entity() {
         let mut store: Store<TestObj> = Store::new();
-        store.insert(circle(1, 0.0, 0.0, 20.0));
+        store.insert_or_replace(circle(1, 0.0, 0.0, 20.0));
         let latest = circle(1, 1.0, 1.0, 20.0);
-        store.update(latest);
+        store.insert_or_replace(latest);
 
         assert_eq!(store.get(&1).unwrap().aabb, latest.aabb);
         let all: Vec<_> = store.iter().map(|o| o.aabb).collect();

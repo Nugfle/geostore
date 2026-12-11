@@ -185,25 +185,23 @@ fn bench_iter(c: &mut Criterion) {
     let mut group = c.benchmark_group("iter");
 
     for n in SIZES {
-        for density in Density::ALL {
-            let fixture = Fixture::new(n, density);
-            check_fixture(&fixture, n, density);
+        let fixture = Fixture::new(n, Density::Dense);
+        check_fixture(&fixture, n, Density::Dense);
 
-            // One element per entity makes Criterion report entities per
-            // second.
-            group.throughput(Throughput::Elements(n as u64));
-            let id = BenchmarkId::new(density.label(), n);
-            group.bench_with_input(id, &fixture, |b, fixture| {
-                b.iter(|| {
-                    let mut visited = 0usize;
-                    for entity in fixture.store.iter() {
-                        black_box(entity);
-                        visited += 1;
-                    }
-                    black_box(visited)
-                });
+        // One element per entity makes Criterion report entities per
+        // second.
+        group.throughput(Throughput::Elements(n as u64));
+        let id = BenchmarkId::new(Density::Dense.label(), n);
+        group.bench_with_input(id, &fixture, |b, fixture| {
+            b.iter(|| {
+                let mut visited = 0usize;
+                for entity in fixture.store.iter() {
+                    black_box(entity);
+                    visited += 1;
+                }
+                black_box(visited)
             });
-        }
+        });
     }
 
     group.finish();
