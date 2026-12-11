@@ -46,16 +46,6 @@ impl GeoObj for Vehicle {
     }
 }
 
-impl From<&Vehicle> for Vehicle {
-    fn from(vehicle: &Vehicle) -> Self {
-        Self {
-            id: vehicle.id,
-            lon: vehicle.lon,
-            lat: vehicle.lat,
-        }
-    }
-}
-
 fn main() {
     let mut store: Store<Vehicle> = Store::new();
 
@@ -69,38 +59,44 @@ fn main() {
         lon: 13.4051,
         lat: 52.52,
     };
+    let truck_id = truck.id;
+    let truck_aabb = truck.get_aabb();
 
-    // Insert the car and truck.
-    store.insert(&car);
-    store.insert(&truck);
+    // Insert the car and truck. `insert` takes ownership of the entity.
+    store.insert(car.clone());
+    store.insert(truck);
 
-    // The truck's envelope intersects the car's, so the car is an envelope
+    // The car's envelope intersects the truck's, so the car is an envelope
     // candidate. The store does not run exact geometry checks.
     let candidates: Vec<_> = store
-        .query(truck.get_aabb())
-        .filter(|o| o.id != truck.id)
+        .query(truck_aabb)
+        .filter(|o| o.id != truck_id)
         .collect();
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, car.id);
 
-    // Move the car and update it by id.
+    // Move the car and update it by id. `update` also takes ownership and
+    // returns the previous entity.
     car.lon = 13.50;
-    store.update(&car);
+    let replaced = store.update(car).expect("the car is stored");
+    assert_eq!(replaced.lon, 13.405);
 
     // Remove by id; the stored object is returned.
-    assert!(store.remove(car.id).is_some());
+    assert!(store.remove(replaced.id).is_some());
 }
 ```
 
-`Store::insert` and `Store::update` return the entity they replaced, if any
-(`None` for a new ID, or for `update` on an unknown ID). To find candidates,
-query the store with an envelope: `Store::query` returns a lazy iterator over
-every stored entity whose envelope intersects it. These are candidates only:
-the store does not run exact geometry checks. Filter the iterator with your own
-geometry logic.
+`Store::insert` and `Store::update` take ownership of the entity and return
+the entity they replaced, if any (`None` for a new ID, or for `update` on an
+unknown ID). To find candidates, query the store with an envelope:
+`Store::query` returns a lazy iterator over every stored entity whose envelope
+intersects it. These are candidates only: the store does not run exact
+geometry checks. Filter the iterator with your own geometry logic.
 
-Use `Store::get` to look up an entity by ID. `Store::len`, `Store::is_empty`,
-and `Store::tree_len` report the store and index sizes.
+Use `Store::get` to look up an entity by ID, and `Store::iter` to iterate over
+all stored entities. `Store::len`, `Store::is_empty`, and `Store::tree_len`
+report the store and index sizes, while `Store::clear` removes every entity
+from the store.
 
 For polygons, use `aabb_for_polygon`; polygon coordinates are also interpreted
 as longitude/latitude. Use `Store::from_entities` to build a store from an

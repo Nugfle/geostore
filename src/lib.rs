@@ -21,7 +21,7 @@ pub struct QueryIter<'a, O>
 where
     O: GeoObj,
 {
-    store: &'a HashMap<O::Key, O>,
+    store: &'a HashMap<O::Key, (O, AABB<Ecef>)>,
     inner: LocateInEnvelopeIntersecting<'a, IndexNode<O::Key>>,
 }
 
@@ -30,7 +30,7 @@ where
     O: GeoObj,
 {
     fn new(
-        store: &'a HashMap<O::Key, O>,
+        store: &'a HashMap<O::Key, (O, AABB<Ecef>)>,
         inner: LocateInEnvelopeIntersecting<'a, IndexNode<O::Key>>,
     ) -> Self {
         Self { store, inner }
@@ -45,7 +45,7 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         for node in self.inner.by_ref() {
-            if let Some(obj) = self.store.get(&node.id) {
+            if let Some((obj, _)) = self.store.get(&node.id) {
                 return Some(obj);
             }
         }
@@ -88,7 +88,7 @@ where
     O: GeoObj,
 {
     store: RTree<IndexNode<O::Key>>,
-    id_map: HashMap<O::Key, O>,
+    id_map: HashMap<O::Key, (O, AABB<Ecef>)>,
 }
 
 impl<O> Default for Store<O>
@@ -113,7 +113,7 @@ where
     }
     /// Returns the entity with the given ID.
     pub fn get(&self, id: &O::Key) -> Option<&O> {
-        self.id_map.get(id)
+        self.id_map.get(id).map(|(o, _)| o)
     }
 
     /// Returns the number of stored entities.
@@ -126,12 +126,24 @@ where
         self.id_map.is_empty()
     }
 
+    /// Removes all entities from the store while keeping the allocated memory
+    /// for reuse.
+    pub fn clear(&mut self) {
+        self.store = RTree::new();
+        self.id_map.clear();
+    }
+
     /// Returns the number of entries in the spatial index.
     ///
     /// This should always equal [`Store::len`]; a mismatch indicates a stale
     /// index entry.
     pub fn tree_len(&self) -> usize {
         self.store.size()
+    }
+
+    /// Returns a read-only iterator over the entities stored in the store.
+    pub fn iter(&self) -> impl Iterator<Item = &O> {
+        self.id_map.values().map(|(obj, _)| obj)
     }
 }
 
@@ -151,14 +163,15 @@ where
         let mut id_map = HashMap::new();
         entities.into_iter().for_each(|entity| {
             let obj: O = entity.into();
-            id_map.insert(obj.get_id().clone(), obj);
+            let aabb = obj.get_aabb();
+            id_map.insert(obj.get_id().clone(), (obj, aabb));
         });
 
         let nodes = id_map
             .values()
-            .map(|obj| IndexNode {
+            .map(|(obj, aabb)| IndexNode {
                 id: obj.get_id().clone(),
-                aabb: obj.get_aabb(),
+                aabb: *aabb,
             })
             .collect();
 
@@ -168,7 +181,7 @@ where
         }
     }
 
-    /// Inserts an entity.
+    /// Inserts an entity, taking ownership of it.
     ///
     /// If an entity with the same ID is already stored, it is replaced as if
     /// by [`Store::update`], and the previous entity is returned. Otherwise
@@ -177,24 +190,23 @@ where
     /// To find envelope candidates around the new entity, query the store
     /// with [`Store::query`]. The results are candidates only; run an exact
     /// geometry check if one is needed.
-    pub fn insert<E>(&mut self, entity: E) -> Option<O>
-    where
-        E: Into<O>,
-    {
-        let obj: O = entity.into();
+    pub fn insert(&mut self, entity: O) -> Option<O> {
+        let obj = entity;
         let id = obj.get_id();
         if self.id_map.contains_key(id) {
             return self.replace(obj);
         }
 
+        let aabb = obj.get_aabb();
         self.store.insert(IndexNode {
             id: id.clone(),
-            aabb: obj.get_aabb(),
+            aabb,
         });
-        self.id_map.insert(id.clone(), obj)
+        self.id_map.insert(id.clone(), (obj, aabb)).map(|(o, _)| o)
     }
 
-    /// Replaces the stored entity with the same ID.
+    /// Replaces the stored entity with the same ID, taking ownership of the
+    /// new entity.
     ///
     /// Returns the previous entity. If no entity with this ID exists, the
     /// store is left unchanged and `None` is returned.
@@ -202,27 +214,27 @@ where
     /// To find envelope candidates around the new geometry, query the store
     /// with [`Store::query`]. The results are candidates only; run an exact
     /// geometry check if one is needed.
-    pub fn update<E>(&mut self, entity: E) -> Option<O>
-    where
-        E: Into<O>,
-    {
-        self.replace(entity.into())
+    pub fn update(&mut self, entity: O) -> Option<O> {
+        self.replace(entity)
     }
 
     fn replace(&mut self, obj: O) -> Option<O> {
         let id = obj.get_id();
-        let old_aabb = self.id_map.get(id).map(|old| old.get_aabb())?;
+        let old_aabb = self.id_map.get(id).map(|(_, aabb)| aabb)?;
 
         self.store.remove(&IndexNode {
             id: id.clone(),
-            aabb: old_aabb,
+            aabb: *old_aabb,
         });
 
+        let new_aabb = obj.get_aabb();
         self.store.insert(IndexNode {
             id: id.clone(),
-            aabb: obj.get_aabb(),
+            aabb: new_aabb,
         });
-        self.id_map.insert(id.clone(), obj)
+        self.id_map
+            .insert(id.clone(), (obj, new_aabb))
+            .map(|(o, _)| o)
     }
 
     /// Returns an iterator over the entities whose envelopes intersect `aabb`.
@@ -240,10 +252,10 @@ where
     ///
     /// Returns `None` if no entity with this ID is stored.
     pub fn remove(&mut self, id: O::Key) -> Option<O> {
-        let aabb = self.id_map.get(&id)?.get_aabb();
+        let (_, aabb) = *self.id_map.get(&id)?;
         let old = self.id_map.remove(&id);
         self.store.remove(&IndexNode { id, aabb });
-        old
+        old.map(|(o, _)| o)
     }
 }
 
@@ -255,10 +267,16 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Copy)]
     struct TestObj {
         id: u128,
         aabb: AABB<[f64; 3]>,
+    }
+
+    impl From<&TestObj> for TestObj {
+        fn from(value: &TestObj) -> Self {
+            *value
+        }
     }
 
     impl GeoObj for TestObj {
@@ -268,15 +286,6 @@ mod tests {
         }
         fn get_aabb(&self) -> AABB<[f64; 3]> {
             self.aabb
-        }
-    }
-
-    impl From<&TestObj> for TestObj {
-        fn from(value: &TestObj) -> Self {
-            TestObj {
-                id: value.id,
-                aabb: value.aabb,
-            }
         }
     }
 
@@ -294,17 +303,64 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::needless_borrows_for_generic_args)]
-    fn insert_and_update_accept_borrowed_entities() {
+    fn insert_and_update_accept_owned_entities() {
         let mut store: Store<TestObj> = Store::new();
         let a = circle(1, 13.405, 52.52, 20.0);
         let b = circle(2, 13.4051, 52.52, 20.0);
 
-        store.insert(&a);
-        store.insert(&b);
-        store.update(&a);
+        store.insert(a);
+        store.insert(b);
+        store.update(a);
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
+    }
+
+    #[test]
+    fn iter_returns_every_stored_entity() {
+        let mut store: Store<TestObj> = Store::new();
+        let entities = [
+            circle(1, 13.405, 52.52, 20.0),
+            circle(2, 13.4051, 52.52, 20.0),
+            circle(3, 14.0, 53.0, 20.0),
+        ];
+        for entity in entities {
+            store.insert(entity);
+        }
+
+        let mut ids: Vec<u128> = store.iter().map(|obj| obj.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3]);
+    }
+
+    #[test]
+    fn iter_on_an_empty_store_is_empty() {
+        let store: Store<TestObj> = Store::new();
+
+        assert_eq!(store.iter().count(), 0);
+    }
+
+    #[test]
+    fn clear_removes_all_entities_and_allows_reuse() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.insert(circle(2, 13.4051, 52.52, 20.0));
+
+        store.clear();
+
+        assert!(store.is_empty());
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.tree_len(), 0);
+        assert_eq!(store.iter().count(), 0);
+        assert_eq!(
+            store
+                .query(aabb_from_circle(Point::new(13.405, 52.52), 20.0, 0.0))
+                .count(),
+            0
+        );
+
+        store.insert(circle(3, 14.0, 53.0, 20.0));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.tree_len(), 1);
     }
 
     #[test]

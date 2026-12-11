@@ -14,11 +14,13 @@
 //! entities for sparse data and several hundred for dense data. This isolates
 //! how query cost scales with population size and with local entity density.
 //!
-//! * `iter`: consumes the lazy [`Store::query`] iterator without allocating a
-//!   result vector.
+//! * `query/iter`: consumes the lazy [`Store::query`] iterator without
+//!   allocating a result vector.
+//! * `iter`: reads every stored entity through [`Store::iter`].
 //!
-//! Every iteration performs exactly one query, so Criterion's throughput is
-//! reported as queries per second.
+//! Query iterations perform exactly one query, so Criterion's throughput is
+//! reported as queries per second. Full-store iterations report entities per
+//! second.
 
 use std::hint::black_box;
 
@@ -176,7 +178,38 @@ fn check_fixture(fixture: &Fixture, n: usize, density: Density) {
     }
 }
 
-criterion_group!(benches, bench_query);
+/// Measures a full scan through the store's entity iterator. This is the
+/// cheapest way to visit every entity and provides a baseline for how much of
+/// a query's cost comes from the index versus the ID map.
+fn bench_iter(c: &mut Criterion) {
+    let mut group = c.benchmark_group("iter");
+
+    for n in SIZES {
+        for density in Density::ALL {
+            let fixture = Fixture::new(n, density);
+            check_fixture(&fixture, n, density);
+
+            // One element per entity makes Criterion report entities per
+            // second.
+            group.throughput(Throughput::Elements(n as u64));
+            let id = BenchmarkId::new(density.label(), n);
+            group.bench_with_input(id, &fixture, |b, fixture| {
+                b.iter(|| {
+                    let mut visited = 0usize;
+                    for entity in fixture.store.iter() {
+                        black_box(entity);
+                        visited += 1;
+                    }
+                    black_box(visited)
+                });
+            });
+        }
+    }
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_query, bench_iter);
 criterion_main!(benches);
 
 /// Small deterministic PRNG so the benchmark does not need another dependency.
