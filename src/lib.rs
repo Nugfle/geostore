@@ -53,6 +53,21 @@ where
     }
 }
 
+/// Returns the entity's envelope, panicking if it is not finite.
+///
+/// A NaN coordinate never compares equal to itself, so the R-tree could not
+/// find such an entry again and would keep it after the entity was removed.
+fn checked_aabb<O: GeoObj>(obj: &O) -> AABB<Ecef> {
+    let aabb = obj.get_aabb();
+    let finite = aabb
+        .lower()
+        .iter()
+        .chain(aabb.upper().iter())
+        .all(|c| c.is_finite());
+    assert!(finite, "GeoObj::get_aabb must return finite coordinates");
+    aabb
+}
+
 /// An entry in the spatial index.
 ///
 /// The R-tree only stores an entity's ID and envelope. The entity itself is
@@ -153,6 +168,10 @@ where
 {
     /// Builds a store from an existing collection in one bulk load.
     ///
+    /// # Panics
+    ///
+    /// Panics if any entity's envelope has a NaN or infinite coordinate.
+    ///
     /// If the collection contains duplicate IDs, the last entity for each ID
     /// is kept.
     pub fn from_entities<I>(entities: I) -> Self
@@ -163,7 +182,7 @@ where
         let mut id_map = HashMap::new();
         entities.into_iter().for_each(|entity| {
             let obj: O = entity.into();
-            let aabb = obj.get_aabb();
+            let aabb = checked_aabb(&obj);
             id_map.insert(obj.get_id().clone(), (obj, aabb));
         });
 
@@ -183,6 +202,10 @@ where
 
     /// Inserts an entity, taking ownership of it.
     ///
+    /// # Panics
+    ///
+    /// Panics if the entity's envelope has a NaN or infinite coordinate.
+    ///
     /// If an entity with the same ID is already stored, it is replaced as if
     /// by [`Store::update`], and the previous entity is returned. Otherwise
     /// returns `None`.
@@ -197,7 +220,7 @@ where
             return self.replace(obj);
         }
 
-        let aabb = obj.get_aabb();
+        let aabb = checked_aabb(&obj);
         self.store.insert(IndexNode {
             id: id.clone(),
             aabb,
@@ -207,6 +230,10 @@ where
 
     /// Replaces the stored entity with the same ID, taking ownership of the
     /// new entity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the new entity's envelope has a NaN or infinite coordinate.
     ///
     /// Returns the previous entity. If no entity with this ID exists, the
     /// store is left unchanged and `None` is returned.
@@ -227,7 +254,7 @@ where
             aabb: *old_aabb,
         });
 
-        let new_aabb = obj.get_aabb();
+        let new_aabb = checked_aabb(&obj);
         self.store.insert(IndexNode {
             id: id.clone(),
             aabb: new_aabb,
@@ -261,6 +288,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use geo::Point;
 
     use crate::aabb_from_circle;
@@ -472,5 +501,204 @@ mod tests {
         assert_eq!(store.len(), 2);
         assert_eq!(store.tree_len(), 2);
         assert_eq!(store.get(&1).unwrap().aabb, objects[1].aabb);
+    }
+
+    /// An entity whose `get_aabb` changes on every call. The store must not
+    /// depend on `get_aabb` being pure: it caches the envelope at insert time.
+    #[derive(Debug)]
+    struct Drifting {
+        id: u128,
+        calls: Cell<u32>,
+    }
+
+    impl GeoObj for Drifting {
+        type Key = u128;
+        fn get_id(&self) -> &Self::Key {
+            &self.id
+        }
+        fn get_aabb(&self) -> AABB<[f64; 3]> {
+            let n = self.calls.get();
+            self.calls.set(n + 1);
+            AABB::from_corners([n as f64; 3], [n as f64 + 1.0; 3])
+        }
+    }
+
+    #[test]
+    fn index_stays_consistent_when_get_aabb_is_not_pure() {
+        let mut store: Store<Drifting> = Store::new();
+        for id in 0..10 {
+            store.insert(Drifting {
+                id,
+                calls: Cell::new(0),
+            });
+        }
+        for id in 0..10 {
+            store.update(Drifting {
+                id,
+                calls: Cell::new(0),
+            });
+        }
+        assert_eq!(store.len(), 10);
+        assert_eq!(store.tree_len(), 10);
+
+        for id in 0..10 {
+            assert!(store.remove(id).is_some());
+        }
+        assert!(store.is_empty());
+        assert_eq!(store.tree_len(), 0);
+    }
+
+    #[test]
+    fn remove_of_an_unknown_id_leaves_the_store_unchanged() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 13.405, 52.52, 20.0));
+
+        assert!(store.remove(99).is_none());
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.tree_len(), 1);
+        assert!(store.get(&1).is_some());
+    }
+
+    #[test]
+    fn remove_twice_returns_none_the_second_time() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 13.405, 52.52, 20.0));
+
+        assert!(store.remove(1).is_some());
+        assert!(store.remove(1).is_none());
+        assert_eq!(store.tree_len(), 0);
+    }
+
+    #[test]
+    fn an_id_can_be_reinserted_after_removal() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.remove(1);
+
+        let moved = circle(1, 14.0, 53.0, 20.0);
+        let moved_aabb = moved.aabb;
+        assert!(store.insert(moved).is_none());
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.tree_len(), 1);
+        assert_eq!(query_ids(&store, moved_aabb), [1]);
+    }
+
+    #[test]
+    fn updating_with_an_identical_envelope_keeps_one_entry() {
+        let mut store: Store<TestObj> = Store::new();
+        let entity = circle(1, 13.405, 52.52, 20.0);
+        store.insert(entity);
+
+        let previous = store.update(entity).expect("entity is stored");
+        assert_eq!(previous.aabb, entity.aabb);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.tree_len(), 1);
+        assert_eq!(query_ids(&store, entity.aabb), [1]);
+    }
+
+    #[test]
+    fn from_entities_with_no_input_is_empty() {
+        let store: Store<TestObj> = Store::from_entities(Vec::<TestObj>::new());
+
+        assert!(store.is_empty());
+        assert_eq!(store.tree_len(), 0);
+        assert_eq!(store.iter().count(), 0);
+    }
+
+    #[test]
+    fn query_with_a_point_envelope_finds_envelopes_that_contain_it() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(TestObj {
+            id: 1,
+            aabb: AABB::from_corners([0.0; 3], [2.0; 3]),
+        });
+        store.insert(TestObj {
+            id: 2,
+            aabb: AABB::from_corners([5.0; 3], [6.0; 3]),
+        });
+
+        let point = AABB::from_point([1.0; 3]);
+        assert_eq!(query_ids(&store, point), [1]);
+    }
+
+    #[test]
+    fn query_with_a_disjoint_envelope_is_empty() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 13.405, 52.52, 20.0));
+
+        let far = aabb_from_circle(Point::new(-70.0, -33.0), 20.0, 0.0);
+        assert!(query_ids(&store, far).is_empty());
+    }
+
+    #[test]
+    fn remove_all_entities_from_a_bulk_loaded_store() {
+        let count = 500u128;
+        let entities = (0..count).map(|i| {
+            let lon = 13.0 + (i as f64) * 0.001;
+            circle(i, lon, 52.52, 25.0)
+        });
+        let mut store: Store<TestObj> = Store::from_entities(entities);
+        assert_eq!(store.tree_len(), count as usize);
+
+        for id in (0..count).step_by(2) {
+            assert!(store.remove(id).is_some());
+        }
+        assert_eq!(store.len(), (count / 2) as usize);
+        assert_eq!(store.tree_len(), (count / 2) as usize);
+
+        let whole_world = AABB::from_corners([-1.0e7; 3], [1.0e7; 3]);
+        let mut remaining = query_ids(&store, whole_world);
+        remaining.sort_unstable();
+        let expected: Vec<u128> = (1..count).step_by(2).collect();
+        assert_eq!(remaining, expected);
+
+        for id in (1..count).step_by(2) {
+            assert!(store.remove(id).is_some());
+        }
+        assert!(store.is_empty());
+        assert_eq!(store.tree_len(), 0);
+        assert!(query_ids(&store, whole_world).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "finite coordinates")]
+    fn insert_rejects_a_nan_envelope() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(TestObj {
+            id: 1,
+            aabb: AABB::from_corners([f64::NAN; 3], [f64::NAN; 3]),
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "finite coordinates")]
+    fn update_rejects_an_infinite_envelope() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 13.405, 52.52, 20.0));
+        store.update(TestObj {
+            id: 1,
+            aabb: AABB::from_corners([0.0; 3], [f64::INFINITY; 3]),
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "finite coordinates")]
+    fn from_entities_rejects_a_nan_envelope() {
+        let _: Store<TestObj> = Store::from_entities([TestObj {
+            id: 1,
+            aabb: AABB::from_corners([f64::NAN; 3], [f64::NAN; 3]),
+        }]);
+    }
+
+    #[test]
+    fn get_and_iter_return_the_most_recent_entity() {
+        let mut store: Store<TestObj> = Store::new();
+        store.insert(circle(1, 0.0, 0.0, 20.0));
+        let latest = circle(1, 1.0, 1.0, 20.0);
+        store.update(latest);
+
+        assert_eq!(store.get(&1).unwrap().aabb, latest.aabb);
+        let all: Vec<_> = store.iter().map(|o| o.aabb).collect();
+        assert_eq!(all, [latest.aabb]);
     }
 }

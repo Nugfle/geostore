@@ -157,4 +157,150 @@ mod tests {
         assert_eq!(with_hole.lower(), without_hole.lower());
         assert_eq!(with_hole.upper(), without_hole.upper());
     }
+
+    fn contains(aabb: &AABB<Ecef>, p: Ecef) -> bool {
+        let (lo, hi) = (aabb.lower(), aabb.upper());
+        (0..3).all(|i| lo[i] <= p[i] && p[i] <= hi[i])
+    }
+
+    /// Point at ECEF distance `dist_m` from `centre` in the local tangent
+    /// plane, at compass `bearing` (radians, clockwise from north). Using ECEF
+    /// unit vectors avoids the error of a metres-per-degree approximation.
+    fn tangent_point(lon: f64, lat: f64, alt: f64, bearing: f64, dist_m: f64) -> Ecef {
+        let (lon, lat) = (lon.to_radians(), lat.to_radians());
+        let (sl, cl) = lon.sin_cos();
+        let (sp, cp) = lat.sin_cos();
+        let east = [-sl, cl, 0.0];
+        let north = [-sp * cl, -sp * sl, cp];
+        let c = wgs84_to_ecef(lat.to_degrees(), lon.to_degrees(), alt);
+        let (sb, cb) = bearing.sin_cos();
+        [
+            c[0] + dist_m * (cb * north[0] + sb * east[0]),
+            c[1] + dist_m * (cb * north[1] + sb * east[1]),
+            c[2] + dist_m * (cb * north[2] + sb * east[2]),
+        ]
+    }
+
+    #[test]
+    fn circle_box_contains_every_point_on_its_circumference() {
+        let centers = [
+            (13.405, 52.52, 0.0),      // Berlin
+            (0.0, 0.0, 0.0),           // equator / prime meridian
+            (179.9999, 0.0, 0.0),      // antimeridian
+            (-179.9999, -10.0, 0.0),   // antimeridian, southern hemisphere
+            (-74.0, 40.7, 0.0),        // New York
+            (151.2, -33.9, 0.0),       // Sydney
+            (0.0, 89.9999, 0.0),       // near the north pole
+            (0.0, -89.9999, 0.0),      // near the south pole
+            (13.405, 52.52, 10_000.0), // altitude above the surface
+            (13.405, 52.52, -400.0),   // altitude below the surface
+        ];
+
+        for (lon, lat, alt) in centers {
+            for radius in [0.5, 25.0, 300.0] {
+                let aabb = aabb_from_circle(Point::new(lon, lat), radius, alt);
+                for step in 0..360 {
+                    let bearing = (step as f64).to_radians();
+                    let p = tangent_point(lon, lat, alt, bearing, radius);
+                    assert!(
+                        contains(&aabb, p),
+                        "point at bearing {step} on circle ({lon}, {lat}, alt {alt}) \
+                         with radius {radius} is outside the box"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_radius_circle_is_a_tiny_box_around_its_centre() {
+        let aabb = aabb_from_circle(Point::new(13.405, 52.52), 0.0, 0.0);
+        let c = wgs84_to_ecef(52.52, 13.405, 0.0);
+        assert!(contains(&aabb, c));
+        let width = aabb.upper()[0] - aabb.lower()[0];
+        assert!((width - 2.0 * EPSILON).abs() < 1e-9);
+    }
+
+    #[test]
+    fn circle_box_grows_with_radius() {
+        let small = aabb_from_circle(Point::new(13.405, 52.52), 10.0, 0.0);
+        let large = aabb_from_circle(Point::new(13.405, 52.52), 1000.0, 0.0);
+        for i in 0..3 {
+            assert!(large.lower()[i] < small.lower()[i]);
+            assert!(large.upper()[i] > small.upper()[i]);
+        }
+    }
+
+    /// Points sampled along every edge of `polygon` (linearly in lon/lat,
+    /// which is how `geo` defines the edges) plus its vertices.
+    fn edge_samples(polygon: &Polygon) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        for line in polygon.exterior().lines() {
+            for step in 0..=64 {
+                let t = step as f64 / 64.0;
+                out.push((
+                    line.start.x + (line.end.x - line.start.x) * t,
+                    line.start.y + (line.end.y - line.start.y) * t,
+                ));
+            }
+        }
+        out
+    }
+
+    fn square(lon0: f64, lat0: f64, lon1: f64, lat1: f64) -> Polygon {
+        Polygon::new(
+            LineString::from(vec![
+                (lon0, lat0),
+                (lon1, lat0),
+                (lon1, lat1),
+                (lon0, lat1),
+                (lon0, lat0),
+            ]),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn polygon_box_contains_sampled_edge_points() {
+        let polygons = [
+            ("berlin block", square(13.40, 52.51, 13.42, 52.53)),
+            ("equator 10 deg", square(0.0, 0.0, 10.0, 10.0)),
+            ("north polar cap", square(0.0, 80.0, 90.0, 89.9)),
+            ("south polar cap", square(-180.0, -89.9, 180.0, -80.0)),
+            ("antimeridian strip", square(179.0, -1.0, -179.0, 1.0)),
+            ("large mid-latitude", square(-20.0, 30.0, 40.0, 60.0)),
+        ];
+
+        for (name, polygon) in &polygons {
+            for alt in [0.0, 500.0, -300.0] {
+                let aabb = aabb_for_polygon(polygon, alt);
+                for (lon, lat) in edge_samples(polygon) {
+                    let p = wgs84_to_ecef(lat, lon, alt);
+                    assert!(
+                        contains(&aabb, p),
+                        "edge point ({lon}, {lat}) of `{name}` at alt {alt} is outside the box"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn polygon_box_contains_all_vertices_of_a_triangle_spanning_the_pole() {
+        let triangle = Polygon::new(
+            LineString::from(vec![(0.0, 85.0), (120.0, 85.0), (240.0, 85.0), (0.0, 85.0)]),
+            Vec::new(),
+        );
+        let aabb = aabb_for_polygon(&triangle, 0.0);
+        for (lon, lat) in edge_samples(&triangle) {
+            assert!(contains(&aabb, wgs84_to_ecef(lat, lon, 0.0)));
+        }
+    }
+
+    #[test]
+    fn single_vertex_polygon_is_a_point_envelope_with_margin() {
+        let polygon = Polygon::new(LineString::from(vec![(13.405, 52.52)]), Vec::new());
+        let aabb = aabb_for_polygon(&polygon, 0.0);
+        assert!(contains(&aabb, wgs84_to_ecef(52.52, 13.405, 0.0)));
+    }
 }
