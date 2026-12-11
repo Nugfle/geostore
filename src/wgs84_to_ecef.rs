@@ -1,4 +1,4 @@
-use geo::{HasDimensions, Point, Polygon};
+use geo::{Point, Polygon};
 use rstar::AABB;
 
 const WGS84_A: f64 = 6_378_137.0;
@@ -49,40 +49,54 @@ pub fn aabb_from_circle(position: Point, radius: f64, alt_m: f64) -> AABB<Ecef> 
 /// Only the exterior ring is converted. Holes are contained within the
 /// exterior ring and cannot expand the polygon's bounding box. An empty
 /// polygon yields a point envelope at the equator.
-pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64, margin: f64) -> AABB<Ecef> {
-    if polygon.exterior().is_empty() {
+pub fn aabb_for_polygon(polygon: &Polygon, alt_m: f64) -> AABB<Ecef> {
+    let coords = &polygon.exterior().0;
+    let Some(first) = coords.first() else {
         return AABB::from_point(wgs84_to_ecef(0.0, 0.0, alt_m));
+    };
+
+    let first_ecef = wgs84_to_ecef(first.y, first.x, alt_m);
+    let mut lower = first_ecef;
+    let mut upper = first_ecef;
+    let mut previous = *first;
+    let mut max_edge_angle = 0.0f64;
+
+    // A closed ring repeats its first vertex at the end. That vertex cannot
+    // change the envelope, so skip converting it, but still account for the
+    // closing edge.
+    let closed = coords.len() > 1 && coords.last() == Some(first);
+    let end = if closed {
+        coords.len() - 1
+    } else {
+        coords.len()
+    };
+
+    for coord in &coords[1..end] {
+        let point = wgs84_to_ecef(coord.y, coord.x, alt_m);
+        lower = [
+            lower[0].min(point[0]),
+            lower[1].min(point[1]),
+            lower[2].min(point[2]),
+        ];
+        upper = [
+            upper[0].max(point[0]),
+            upper[1].max(point[1]),
+            upper[2].max(point[2]),
+        ];
+        max_edge_angle =
+            max_edge_angle.max((coord.x - previous.x).abs() + (coord.y - previous.y).abs());
+        previous = *coord;
     }
-    let (lower, upper) = polygon
-        .exterior()
-        .points()
-        .map(|p| wgs84_to_ecef(p.y(), p.x(), alt_m))
-        .fold(
-            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
-            |(lower, upper), point| {
-                (
-                    [
-                        lower[0].min(point[0]),
-                        lower[1].min(point[1]),
-                        lower[2].min(point[2]),
-                    ],
-                    [
-                        upper[0].max(point[0]),
-                        upper[1].max(point[1]),
-                        upper[2].max(point[2]),
-                    ],
-                )
-            },
-        );
+
+    if closed {
+        max_edge_angle =
+            max_edge_angle.max((first.x - previous.x).abs() + (first.y - previous.y).abs());
+    }
 
     // WGS84 -> ECEF is nonlinear, so a box around only two opposite
     // envelope corners can exclude parts of the polygon. Use every vertex
     // and add a curvature margin so the (curved) edges stay inside too.
-    let max_edge_angle = polygon
-        .exterior()
-        .lines()
-        .fold(0.0f64, |a, line| a.max(line.dx().abs() + line.dy().abs()))
-        .to_radians();
+    let max_edge_angle = max_edge_angle.to_radians();
     let margin = (WGS84_A + alt_m.abs()) * (1.0 - (max_edge_angle * 0.5).cos()) + EPSILON;
 
     AABB::from_bounds(
@@ -156,6 +170,84 @@ mod tests {
 
         assert_eq!(with_hole.lower(), without_hole.lower());
         assert_eq!(with_hole.upper(), without_hole.upper());
+    }
+
+    /// The previous two-pass implementation, kept as a reference for the
+    /// fused single-pass version.
+    fn reference_aabb(polygon: &Polygon, alt_m: f64) -> AABB<Ecef> {
+        if polygon.exterior().0.is_empty() {
+            return AABB::from_point(wgs84_to_ecef(0.0, 0.0, alt_m));
+        }
+        let (lower, upper) = polygon
+            .exterior()
+            .points()
+            .map(|p| wgs84_to_ecef(p.y(), p.x(), alt_m))
+            .fold(
+                ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]),
+                |(lower, upper), point| {
+                    (
+                        [
+                            lower[0].min(point[0]),
+                            lower[1].min(point[1]),
+                            lower[2].min(point[2]),
+                        ],
+                        [
+                            upper[0].max(point[0]),
+                            upper[1].max(point[1]),
+                            upper[2].max(point[2]),
+                        ],
+                    )
+                },
+            );
+        let max_edge_angle = polygon
+            .exterior()
+            .lines()
+            .fold(0.0f64, |a, line| a.max(line.dx().abs() + line.dy().abs()))
+            .to_radians();
+        let margin = (WGS84_A + alt_m.abs()) * (1.0 - (max_edge_angle * 0.5).cos()) + EPSILON;
+
+        AABB::from_bounds(
+            [lower[0] - margin, lower[1] - margin, lower[2] - margin],
+            [upper[0] + margin, upper[1] + margin, upper[2] + margin],
+        )
+    }
+
+    #[test]
+    fn fused_polygon_aabb_matches_the_two_pass_reference() {
+        let rings = [
+            vec![(13.405, 52.52)],
+            vec![(13.40, 52.51), (13.42, 52.51), (13.42, 52.53)],
+            vec![
+                (13.40, 52.51),
+                (13.42, 52.51),
+                (13.42, 52.53),
+                (13.40, 52.53),
+            ],
+            vec![
+                (13.40, 52.51),
+                (13.42, 52.51),
+                (13.42, 52.53),
+                (13.40, 52.53),
+                (13.40, 52.51),
+            ],
+            vec![
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+                (0.0, 0.0),
+            ],
+        ];
+
+        for ring in rings {
+            let polygon = Polygon::new(LineString::from(ring), Vec::new());
+            for alt in [0.0, 500.0, -300.0] {
+                assert_eq!(
+                    aabb_for_polygon(&polygon, alt),
+                    reference_aabb(&polygon, alt)
+                );
+            }
+        }
     }
 
     fn contains(aabb: &AABB<Ecef>, p: Ecef) -> bool {
