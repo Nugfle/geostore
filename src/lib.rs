@@ -208,30 +208,28 @@ where
     ///
     /// Panics if the new entity's envelope has a NaN or infinite coordinate.
     ///
-    /// Returns the previous entity if this ID was already stored, or `None`
-    /// when the entity was newly inserted.
+    /// Returns the aabb of obj.
     ///
     /// To find envelope candidates around the new geometry, query the store
     /// with [`Store::query`]. The results are candidates only; run an exact
     /// geometry check if one is needed.
-    pub fn insert_or_replace(&mut self, obj: O) -> Option<O> {
+    pub fn insert_or_replace(&mut self, obj: O) -> AABB<Ecef> {
         let id = obj.get_id().clone();
         let aabb = checked_aabb(&obj);
         match self.id_map.insert(id.clone(), (obj, aabb)) {
-            Some((old_obj, old_aabb)) if old_aabb == aabb => Some(old_obj),
-            Some((old_obj, old_aabb)) => {
+            Some((_, old_aabb)) if old_aabb == aabb => (),
+            Some((_, old_aabb)) => {
                 self.store.remove(&IndexNode {
                     id: id.clone(),
                     aabb: old_aabb,
                 });
                 self.store.insert(IndexNode { id, aabb });
-                Some(old_obj)
             }
             None => {
                 self.store.insert(IndexNode { id, aabb });
-                None
             }
         }
+        aabb
     }
 
     /// Returns an iterator over the entities whose envelopes intersect `aabb`.
@@ -366,16 +364,12 @@ mod tests {
         let mut store: Store<TestObj> = Store::new();
         let original = circle(1, 13.405, 52.52, 20.0);
         let original_aabb = original.aabb;
-        assert!(store.insert_or_replace(original).is_none());
+        assert_eq!(store.insert_or_replace(original), original_aabb);
 
         // Same ID, far away: replace the entry instead of adding a second one.
         let moved = circle(1, 14.0, 53.0, 20.0);
         let moved_aabb = moved.aabb;
-        let replaced = store
-            .insert_or_replace(moved)
-            .expect("existing ID should be replaced");
-        assert_eq!(replaced.id, 1);
-        assert_eq!(replaced.aabb, original_aabb);
+        assert_eq!(store.insert_or_replace(moved), moved_aabb);
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
         assert_eq!(store.get(&1).unwrap().aabb, moved_aabb);
@@ -539,7 +533,7 @@ mod tests {
 
         let moved = circle(1, 14.0, 53.0, 20.0);
         let moved_aabb = moved.aabb;
-        assert!(store.insert_or_replace(moved).is_none());
+        assert_eq!(store.insert_or_replace(moved), moved_aabb);
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
         assert_eq!(query_ids(&store, moved_aabb), [1]);
@@ -551,8 +545,7 @@ mod tests {
         let entity = circle(1, 13.405, 52.52, 20.0);
         store.insert_or_replace(entity);
 
-        let previous = store.insert_or_replace(entity).expect("entity is stored");
-        assert_eq!(previous.aabb, entity.aabb);
+        assert_eq!(store.insert_or_replace(entity), entity.aabb);
         assert_eq!(store.len(), 1);
         assert_eq!(store.tree_len(), 1);
         assert_eq!(query_ids(&store, entity.aabb), [1]);

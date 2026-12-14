@@ -76,22 +76,21 @@ fn main() {
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, car.id);
 
-    // Move the car and update it by id. `insert_or_replace` also takes
-    // ownership and returns the previous entity.
+    // Move the car and update it by id. `insert_or_replace` takes ownership
+    // and returns the envelope of the inserted entity.
+    let car_id = car.id;
     car.lon = 13.50;
-    let replaced = store
-        .insert_or_replace(car)
-        .expect("the car is stored");
-    assert_eq!(replaced.lon, 13.405);
+    store.insert_or_replace(car);
+    assert_eq!(store.get(&car_id).unwrap().lon, 13.50);
 
     // Remove by id; the stored object is returned.
-    assert!(store.remove(replaced.id).is_some());
+    assert!(store.remove(car_id).is_some());
 }
 ```
 
 `Store::insert_or_replace` inserts a new entity or replaces the stored entity
-with the same ID. It takes ownership of the entity and returns the entity it
-replaced, if any (`None` for a new ID). To find candidates, query the store
+with the same ID. It takes ownership of the entity and returns its envelope.
+To find candidates, query the store
 with an envelope: `Store::query` returns a lazy iterator over every stored
 entity whose envelope intersects it. These are candidates only: the store does
 not run exact geometry checks. Filter the iterator with your own geometry
