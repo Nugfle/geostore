@@ -98,6 +98,7 @@ impl<K> RTreeObject for IndexNode<K> {
 /// The ID map owns every entity. The R-tree only stores each entity's ID and
 /// envelope, which keeps the index small and avoids owning or borrowing the
 /// map's values.
+#[derive(Debug, Clone)]
 pub struct Store<O>
 where
     O: GeoObj,
